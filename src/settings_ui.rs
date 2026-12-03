@@ -1,0 +1,702 @@
+//! 极简精炼纯 Win32 原生参数设置小窗模块。
+//!
+//! 特点：
+//! - 左键单击系统托盘图标或点击右键菜单「参数设置…」按需创建；关闭即彻底销毁窗口与字体句柄。
+//! - 仅保留 4 项核心滑块（动画时长、上浮距离、水平抖动幅度、旋转抖动角度）
+//!   以及「恢复默认」「关闭」按钮，拖动即时生效、松手自动落盘。
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CreateFontW, GetMonitorInfoW, GetSysColorBrush, MonitorFromPoint, SetBkMode,
+    CLIP_DEFAULT_PRECIS, COLOR_WINDOW, DEFAULT_CHARSET, DEFAULT_PITCH, DEFAULT_QUALITY, FF_SWISS,
+    FW_NORMAL, HBRUSH, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS,
+    TRANSPARENT,
+};
+use windows::Win32::UI::Controls::{
+    InitCommonControlsEx, ICC_BAR_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
+    TBM_SETPAGESIZE, TBM_SETPOS, TBM_SETRANGE, TBM_SETTICFREQ, TBS_AUTOTICKS, TB_ENDTRACK,
+    TB_THUMBPOSITION, TRACKBAR_CLASSW,
+};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::WindowsAndMessaging::{
+    AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, IsWindow,
+    RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowPos, SetWindowTextW, ShowWindow,
+    BS_PUSHBUTTON, HWND_TOP, SW_RESTORE, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC,
+    WM_HSCROLL, WM_NCDESTROY, WM_SETFONT, WM_USER, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
+    WS_EX_WINDOWEDGE, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+};
+
+use crate::config::Config;
+use crate::win_raii::{current_module_instance, OwnedFont};
+
+const SETTINGS_CLASS_NAME: PCWSTR = w!("LetterDanceSettingsClass");
+const TBM_GETPOS_MSG: u32 = WM_USER;
+const SS_LEFT_STYLE: u32 = 0x0000;
+const SS_RIGHT_STYLE: u32 = 0x0002;
+
+const IDC_DURATION_SLIDER: usize = 3010;
+const IDC_DURATION_VAL: usize = 3011;
+const IDC_FLOAT_SLIDER: usize = 3020;
+const IDC_FLOAT_VAL: usize = 3021;
+const IDC_JITTER_SLIDER: usize = 3030;
+const IDC_JITTER_VAL: usize = 3031;
+const IDC_ROT_SLIDER: usize = 3040;
+const IDC_ROT_VAL: usize = 3041;
+const IDC_BTN_RESET: usize = 3050;
+const IDC_BTN_CLOSE: usize = 3051;
+
+struct SettingsWindowState {
+    hwnd: HWND,
+    _font: OwnedFont,
+    config: Arc<RwLock<Config>>,
+    config_path: PathBuf,
+    slider_duration: HWND,
+    val_duration: HWND,
+    slider_float: HWND,
+    val_float: HWND,
+    slider_jitter: HWND,
+    val_jitter: HWND,
+    slider_rot: HWND,
+    val_rot: HWND,
+}
+
+thread_local! {
+    static SETTINGS_STATE: RefCell<Option<SettingsWindowState>> = const { RefCell::new(None) };
+    static CONTROLS_INIT: RefCell<bool> = const { RefCell::new(false) };
+}
+
+/// 设置小窗生命周期管理器（由主线程 `AppContext` 持有）。
+pub struct SettingsWindowManager {
+    config: Arc<RwLock<Config>>,
+    config_path: PathBuf,
+}
+
+impl SettingsWindowManager {
+    pub fn new(config: Arc<RwLock<Config>>, config_path: PathBuf) -> Self {
+        Self { config, config_path }
+    }
+
+    pub fn update_config_path(&mut self, path: PathBuf) {
+        self.config_path = path;
+        SETTINGS_STATE.with(|slot| {
+            if let Some(ref mut st) = *slot.borrow_mut() {
+                st.config_path = self.config_path.clone();
+            }
+        });
+    }
+
+    /// 打开设置小窗；若已打开则置前显示。
+    pub fn open_or_focus(&self) {
+        let existing = SETTINGS_STATE.with(|slot| slot.borrow().as_ref().map(|s| s.hwnd));
+        if let Some(hwnd) = existing {
+            // SAFETY: 若当前仍为有效窗口，恢复并置前。
+            unsafe {
+                if IsWindow(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                    return;
+                }
+            }
+        }
+
+        ensure_common_controls_initialized();
+        if let Ok(state) =
+            create_settings_window(Arc::clone(&self.config), self.config_path.clone())
+        {
+            let hwnd = state.hwnd;
+            SETTINGS_STATE.with(|slot| {
+                *slot.borrow_mut() = Some(state);
+            });
+            self.sync_from_config();
+            // SAFETY: 显示设置窗口并置前。
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    }
+
+    /// 外部通过托盘菜单重载配置时，同步刷新设置窗内滑块显示。
+    pub fn sync_from_config(&self) {
+        let cfg = match self.config.read() {
+            Ok(g) => g.clone(),
+            Err(_) => return,
+        };
+        SETTINGS_STATE.with(|slot| {
+            if let Some(ref st) = *slot.borrow() {
+                sync_controls_to_config(st, &cfg);
+            }
+        });
+    }
+
+    /// 退出主程序时确保销毁设置小窗。
+    pub fn close(&self) {
+        let hwnd_opt = SETTINGS_STATE.with(|slot| slot.borrow().as_ref().map(|s| s.hwnd));
+        if let Some(hwnd) = hwnd_opt {
+            // SAFETY: 若窗口有效则销毁，触发 `WM_NCDESTROY` 自动清理 `SETTINGS_STATE` 与 `_font`。
+            unsafe {
+                if IsWindow(hwnd).as_bool() {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for SettingsWindowManager {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn ensure_common_controls_initialized() {
+    CONTROLS_INIT.with(|flag| {
+        if *flag.borrow() {
+            return;
+        }
+        let icex = INITCOMMONCONTROLSEX {
+            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_BAR_CLASSES | ICC_STANDARD_CLASSES,
+        };
+        // SAFETY: 初始化系统 `msctls_trackbar32` 与标准控件类。
+        unsafe {
+            let _ = InitCommonControlsEx(&icex);
+        }
+        *flag.borrow_mut() = true;
+    });
+}
+
+fn create_settings_window(
+    config: Arc<RwLock<Config>>,
+    config_path: PathBuf,
+) -> windows::core::Result<SettingsWindowState> {
+    let hinstance = current_module_instance();
+
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(settings_wnd_proc),
+        hInstance: hinstance,
+        hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as *mut _),
+        lpszClassName: SETTINGS_CLASS_NAME,
+        ..Default::default()
+    };
+    // SAFETY: 注册本进程设置对话框窗口类。
+    unsafe {
+        let _ = RegisterClassExW(&wc);
+    }
+
+    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+    let ex_style = WS_EX_WINDOWEDGE;
+
+    let (center_x, center_y) = get_active_monitor_center();
+    // SAFETY: 创建固定大小原生设置小窗。
+    let hwnd = unsafe {
+        CreateWindowExW(
+            ex_style,
+            SETTINGS_CLASS_NAME,
+            w!("LetterDance 参数设置"),
+            style,
+            center_x - 195,
+            center_y - 130,
+            390,
+            260,
+            None,
+            None,
+            hinstance,
+            None,
+        )?
+    };
+
+    // SAFETY: 查询新窗口所在显示器的 Per-Monitor DPI。
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let s = dpi as f32 / 96.0;
+    let px = |logical: i32| -> i32 { (logical as f32 * s).round() as i32 };
+
+    let client_w = px(390);
+    let client_h = px(244);
+    let mut win_rect = RECT {
+        left: 0,
+        top: 0,
+        right: client_w,
+        bottom: client_h,
+    };
+    // SAFETY: 根据客户区反算包含标题栏的窗口实际像素外框。
+    unsafe {
+        let _ = AdjustWindowRectEx(&mut win_rect, style, false, ex_style);
+    }
+    let outer_w = win_rect.right - win_rect.left;
+    let outer_h = win_rect.bottom - win_rect.top;
+    // SAFETY: 居中并调整到精确 DPI 缩放尺寸。
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            center_x - outer_w / 2,
+            center_y - outer_h / 2,
+            outer_w,
+            outer_h,
+            Default::default(),
+        );
+    }
+
+    // SAFETY: 创建自适应 DPI 的清晰 `Segoe UI` 字体，由 `OwnedFont` 托管。
+    let hfont = unsafe {
+        CreateFontW(
+            -px(14),
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            OUT_DEFAULT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32,
+            DEFAULT_QUALITY.0 as u32,
+            (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+            w!("Segoe UI"),
+        )
+    };
+    let font = OwnedFont(hfont);
+
+    let label_x = px(18);
+    let label_w = px(108);
+    let ctrl_x = px(130);
+    let slider_w = px(168);
+    let val_x = px(304);
+    let val_w = px(68);
+    let row_h = px(40);
+    let mut y = px(22);
+
+    // 1. 动画时长 (100 ~ 600 ms, 步进 10 ms -> 10..=60)
+    let (slider_duration, val_duration) = create_slider_row(
+        hwnd,
+        font.hfont(),
+        "动画时长",
+        y,
+        label_x,
+        label_w,
+        ctrl_x,
+        slider_w,
+        val_x,
+        val_w,
+        px(28),
+        IDC_DURATION_SLIDER,
+        IDC_DURATION_VAL,
+        10,
+        60,
+        5,
+    )?;
+    y += row_h;
+
+    // 2. 上浮距离 (0.0 ~ 24.0 px, 步进 0.5 px -> 0..=48)
+    let (slider_float, val_float) = create_slider_row(
+        hwnd,
+        font.hfont(),
+        "上浮距离",
+        y,
+        label_x,
+        label_w,
+        ctrl_x,
+        slider_w,
+        val_x,
+        val_w,
+        px(28),
+        IDC_FLOAT_SLIDER,
+        IDC_FLOAT_VAL,
+        0,
+        48,
+        4,
+    )?;
+    y += row_h;
+
+    // 3. 水平抖动幅度 (0.0 ~ 10.0 px, 步进 0.5 px -> 0..=20)
+    let (slider_jitter, val_jitter) = create_slider_row(
+        hwnd,
+        font.hfont(),
+        "水平抖动幅度",
+        y,
+        label_x,
+        label_w,
+        ctrl_x,
+        slider_w,
+        val_x,
+        val_w,
+        px(28),
+        IDC_JITTER_SLIDER,
+        IDC_JITTER_VAL,
+        0,
+        20,
+        2,
+    )?;
+    y += row_h;
+
+    // 4. 旋转抖动角度 (0.0 ~ 15.0 °, 步进 0.5 ° -> 0..=30)
+    let (slider_rot, val_rot) = create_slider_row(
+        hwnd,
+        font.hfont(),
+        "旋转抖动角度",
+        y,
+        label_x,
+        label_w,
+        ctrl_x,
+        slider_w,
+        val_x,
+        val_w,
+        px(28),
+        IDC_ROT_SLIDER,
+        IDC_ROT_VAL,
+        0,
+        30,
+        5,
+    )?;
+    y += row_h + px(14);
+
+    // 5. 底部按钮行：「恢复默认」与「关闭」
+    let btn_w = px(92);
+    let btn_h = px(30);
+    create_button(
+        hwnd,
+        font.hfont(),
+        px(18),
+        y,
+        btn_w,
+        btn_h,
+        IDC_BTN_RESET,
+        "恢复默认",
+    )?;
+    create_button(
+        hwnd,
+        font.hfont(),
+        client_w - px(18) - btn_w,
+        y,
+        btn_w,
+        btn_h,
+        IDC_BTN_CLOSE,
+        "关闭",
+    )?;
+
+    Ok(SettingsWindowState {
+        hwnd,
+        _font: font,
+        config,
+        config_path,
+        slider_duration,
+        val_duration,
+        slider_float,
+        val_float,
+        slider_jitter,
+        val_jitter,
+        slider_rot,
+        val_rot,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_slider_row(
+    parent: HWND,
+    hfont: windows::Win32::Graphics::Gdi::HFONT,
+    title: &str,
+    y: i32,
+    label_x: i32,
+    label_w: i32,
+    ctrl_x: i32,
+    slider_w: i32,
+    val_x: i32,
+    val_w: i32,
+    h: i32,
+    slider_id: usize,
+    val_id: usize,
+    min: i32,
+    max: i32,
+    tic_freq: i32,
+) -> windows::core::Result<(HWND, HWND)> {
+    let hinstance = current_module_instance();
+    create_label(parent, hfont, label_x, y + 4, label_w, h, title);
+
+    // SAFETY: 创建原生 Trackbar 滑块控件，父窗口销毁时自动销毁子控件。
+    let slider = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            TRACKBAR_CLASSW,
+            w!(""),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_TABSTOP
+                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(TBS_AUTOTICKS),
+            ctrl_x,
+            y,
+            slider_w,
+            h,
+            parent,
+            windows::Win32::UI::WindowsAndMessaging::HMENU(slider_id as *mut _),
+            hinstance,
+            None,
+        )?
+    };
+    // SAFETY: 设置滑块范围与步进刻度。
+    unsafe {
+        let range = (((max & 0xFFFF) << 16) | (min & 0xFFFF)) as isize;
+        let _ = SendMessageW(slider, TBM_SETRANGE, WPARAM(1), LPARAM(range));
+        let _ = SendMessageW(slider, TBM_SETTICFREQ, WPARAM(tic_freq as usize), LPARAM(0));
+        let _ = SendMessageW(slider, TBM_SETPAGESIZE, WPARAM(0), LPARAM(2));
+    }
+
+    let val_label = create_static_with_id(parent, hfont, val_x, y + 4, val_w, h, val_id, "", true)?;
+    Ok((slider, val_label))
+}
+
+fn create_label(
+    parent: HWND,
+    hfont: windows::Win32::Graphics::Gdi::HFONT,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    text: &str,
+) {
+    let _ = create_static_with_id(parent, hfont, x, y, w, h, 0, text, false);
+}
+
+fn create_static_with_id(
+    parent: HWND,
+    hfont: windows::Win32::Graphics::Gdi::HFONT,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    id: usize,
+    text: &str,
+    align_right: bool,
+) -> windows::core::Result<HWND> {
+    let hinstance = current_module_instance();
+    let align_flag = if align_right { SS_RIGHT_STYLE } else { SS_LEFT_STYLE };
+    let h_text = HSTRING::from(text);
+    // SAFETY: 创建静态文本控件。
+    let hwnd = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            w!("STATIC"),
+            &h_text,
+            WS_CHILD | WS_VISIBLE | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(align_flag),
+            x,
+            y,
+            w,
+            h,
+            parent,
+            windows::Win32::UI::WindowsAndMessaging::HMENU(id as *mut _),
+            hinstance,
+            None,
+        )?
+    };
+    apply_font(hwnd, hfont);
+    Ok(hwnd)
+}
+
+fn create_button(
+    parent: HWND,
+    hfont: windows::Win32::Graphics::Gdi::HFONT,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    id: usize,
+    text: &str,
+) -> windows::core::Result<HWND> {
+    let hinstance = current_module_instance();
+    let h_text = HSTRING::from(text);
+    // SAFETY: 创建标准按钮子控件。
+    let hwnd = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            w!("BUTTON"),
+            &h_text,
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_TABSTOP
+                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
+            x,
+            y,
+            w,
+            h,
+            parent,
+            windows::Win32::UI::WindowsAndMessaging::HMENU(id as *mut _),
+            hinstance,
+            None,
+        )?
+    };
+    apply_font(hwnd, hfont);
+    Ok(hwnd)
+}
+
+fn apply_font(hwnd: HWND, hfont: windows::Win32::Graphics::Gdi::HFONT) {
+    // SAFETY: 向子控件应用由 `SettingsWindowState::_font` 持有的有效字体句柄。
+    unsafe {
+        let _ = SendMessageW(hwnd, WM_SETFONT, WPARAM(hfont.0 as usize), LPARAM(1));
+    }
+}
+
+fn sync_controls_to_config(st: &SettingsWindowState, cfg: &Config) {
+    let dur_pos = ((cfg.duration_ms.clamp(100, 600) + 5) / 10) as isize;
+    let float_pos = (cfg.float_distance.clamp(0.0, 24.0) * 2.0).round() as isize;
+    let jitter_pos = (cfg.jitter_amplitude.clamp(0.0, 10.0) * 2.0).round() as isize;
+    let rot_pos = (cfg.jitter_rotation_deg.clamp(0.0, 15.0) * 2.0).round() as isize;
+
+    // SAFETY: 更新各 Trackbar 位置。
+    unsafe {
+        let _ = SendMessageW(st.slider_duration, TBM_SETPOS, WPARAM(1), LPARAM(dur_pos));
+        let _ = SendMessageW(st.slider_float, TBM_SETPOS, WPARAM(1), LPARAM(float_pos));
+        let _ = SendMessageW(st.slider_jitter, TBM_SETPOS, WPARAM(1), LPARAM(jitter_pos));
+        let _ = SendMessageW(st.slider_rot, TBM_SETPOS, WPARAM(1), LPARAM(rot_pos));
+    }
+
+    set_label_text(st.val_duration, &format!("{} ms", dur_pos * 10));
+    set_label_text(st.val_float, &format!("{:.1} px", float_pos as f32 * 0.5));
+    set_label_text(st.val_jitter, &format!("{:.1} px", jitter_pos as f32 * 0.5));
+    set_label_text(st.val_rot, &format!("{:.1} °", rot_pos as f32 * 0.5));
+}
+
+fn set_label_text(hwnd: HWND, text: &str) {
+    let h_text = HSTRING::from(text);
+    // SAFETY: 设置静态标签文字。
+    unsafe {
+        let _ = SetWindowTextW(hwnd, &h_text);
+    }
+}
+
+fn read_slider_pos(hwnd: HWND) -> i32 {
+    // SAFETY: 读取 Trackbar 当前整数刻度值（`TBM_GETPOS == WM_USER`）。
+    unsafe { SendMessageW(hwnd, TBM_GETPOS_MSG, WPARAM(0), LPARAM(0)).0 as i32 }
+}
+
+fn get_active_monitor_center() -> (i32, i32) {
+    let mut pt = POINT::default();
+    // SAFETY: 读取当前鼠标坐标以确定活跃显示器工作区。
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    // SAFETY: 查询鼠标所在显示器。
+    let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: 读取显示器工作区。
+    if unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+        let rc = mi.rcWork;
+        ((rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2)
+    } else {
+        (640, 400)
+    }
+}
+
+unsafe extern "system" fn settings_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CTLCOLORSTATIC => {
+            let hdc = HDC(wparam.0 as *mut _);
+            // SAFETY: 让静态标签透明绘制并借用系统窗口白色背景刷，消除传统对话框灰底。
+            unsafe {
+                let _ = SetBkMode(hdc, TRANSPARENT);
+                windows::Win32::Graphics::Gdi::SetTextColor(hdc, COLORREF(0x001E293B));
+                let brush = GetSysColorBrush(COLOR_WINDOW);
+                LRESULT(brush.0 as isize)
+            }
+        }
+        WM_HSCROLL => {
+            let scroll_code = (wparam.0 & 0xFFFF) as u32;
+            let ctrl = HWND(lparam.0 as *mut _);
+            let should_save = scroll_code == TB_ENDTRACK || scroll_code == TB_THUMBPOSITION;
+
+            SETTINGS_STATE.with(|slot| {
+                let guard = slot.borrow();
+                let Some(ref st) = *guard else { return };
+                let mut cfg_guard = match st.config.write() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+
+                if ctrl == st.slider_duration {
+                    let pos = read_slider_pos(st.slider_duration).clamp(10, 60);
+                    let ms = (pos as u32) * 10;
+                    cfg_guard.duration_ms = ms;
+                    set_label_text(st.val_duration, &format!("{ms} ms"));
+                } else if ctrl == st.slider_float {
+                    let pos = read_slider_pos(st.slider_float).clamp(0, 48);
+                    let val = pos as f32 * 0.5;
+                    cfg_guard.float_distance = val;
+                    set_label_text(st.val_float, &format!("{val:.1} px"));
+                } else if ctrl == st.slider_jitter {
+                    let pos = read_slider_pos(st.slider_jitter).clamp(0, 20);
+                    let val = pos as f32 * 0.5;
+                    cfg_guard.jitter_amplitude = val;
+                    set_label_text(st.val_jitter, &format!("{val:.1} px"));
+                } else if ctrl == st.slider_rot {
+                    let pos = read_slider_pos(st.slider_rot).clamp(0, 30);
+                    let val = pos as f32 * 0.5;
+                    cfg_guard.jitter_rotation_deg = val;
+                    set_label_text(st.val_rot, &format!("{val:.1} °"));
+                }
+
+                if should_save {
+                    let _ = cfg_guard.save_to(&st.config_path);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let cmd_id = wparam.0 & 0xFFFF;
+
+            if cmd_id == IDC_BTN_RESET {
+                SETTINGS_STATE.with(|slot| {
+                    let guard = slot.borrow();
+                    let Some(ref st) = *guard else { return };
+                    let def = Config::default();
+                    if let Ok(mut cfg) = st.config.write() {
+                        cfg.duration_ms = def.duration_ms;
+                        cfg.float_distance = def.float_distance;
+                        cfg.jitter_amplitude = def.jitter_amplitude;
+                        cfg.jitter_rotation_deg = def.jitter_rotation_deg;
+                        let _ = cfg.save_to(&st.config_path);
+                        sync_controls_to_config(st, &cfg);
+                    };
+                });
+                return LRESULT(0);
+            }
+
+            if cmd_id == IDC_BTN_CLOSE {
+                // SAFETY: 销毁设置小窗。
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                return LRESULT(0);
+            }
+
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_CLOSE => {
+            // SAFETY: 关闭按钮直接销毁设置小窗（不退出后台托盘程序）。
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            SETTINGS_STATE.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
