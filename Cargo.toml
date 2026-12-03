@@ -2,6 +2,7 @@
 name = "letter_dance"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "轻量级 Windows 系统托盘全系统打字文字上浮与抖动动效工具"
 
 [dependencies]
