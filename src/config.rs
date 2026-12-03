@@ -21,8 +21,8 @@ const CURRENT_CONFIG_VERSION: u32 = 5;
 /// 常规英文/拼音逐字输入时严格限制同时渲染的最多字符数：当前新字 + 前 2 个字符 = 共 3 个。
 pub const MAX_CONCURRENT_GLYPHS: usize = 3;
 
-/// 中文输入法将拼音一次性转为多字中文词句时，单批允许错峰上浮的最大字符数。
-pub const MAX_IME_COMMIT_GLYPHS: usize = 6;
+/// 中文输入法将拼音一次性转为多字中文词句时，整词同步一起上浮允许的最大字符数。
+pub const MAX_IME_COMMIT_GLYPHS: usize = 8;
 
 /// 渲染性能档位（控制动画刷新帧率）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,7 +163,7 @@ impl Config {
         let path = Self::config_path();
         if path.exists() {
             match fs::read_to_string(&path) {
-                Ok(text) => match toml::from_str::<Config>(&text) {
+                Ok(text) => match toml::from_str::<Config>(text.trim_start_matches('\u{FEFF}')) {
                     Ok(mut cfg) => {
                         let migrated = cfg.migrate_if_needed();
                         cfg.sanitize();
@@ -373,5 +373,10 @@ ime_show_pinyin = false
         let cfg = Config::default();
         assert!(cfg.is_process_blacklisted("1Password.exe"));
         assert!(!cfg.is_process_blacklisted("notepad.exe"));
+
+        // 兼容 Windows 记事本保存的 UTF-8 BOM 配置文件
+        let bom_toml = "\u{FEFF}config_version = 5\nduration_ms = 360\n";
+        let parsed: Config = toml::from_str(bom_toml.trim_start_matches('\u{FEFF}')).unwrap();
+        assert_eq!(parsed.duration_ms, 360);
     }
 }

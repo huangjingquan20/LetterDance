@@ -381,6 +381,303 @@ pub fn segment_strip_from_buffer(
     cells
 }
 
+/// 冻结光标/隐藏光标场景下的行内预编辑（如微信 Qt 6 微软拼音组词）前后帧像素 Diff 算法：
+/// 仅比较 `search_left_rel..inner_rel.right` 区间内新增的前景墨迹变化，
+/// 自动跳过底部 1~2px 微软拼音虚线/连续下划线与孤立闪烁光标条，精准切出本次新增的单个拼音字母。
+pub fn diff_preedit_strip_from_buffers(
+    before: &RawBgraImage,
+    after: &RawBgraImage,
+    grab_origin: ScreenRect,
+    inner_rel: ScreenRect,
+    search_left_rel: i32,
+    line_height: f32,
+    enable_bg_mask: bool,
+) -> Option<CapturedCell> {
+    if before.width != after.width
+        || before.height != after.height
+        || inner_rel.left < 0
+        || inner_rel.top < 0
+        || inner_rel.right > after.width
+        || inner_rel.bottom > after.height
+        || inner_rel.right <= inner_rel.left
+        || inner_rel.bottom <= inner_rel.top
+    {
+        return None;
+    }
+
+    let (bg_color, _) = sample_border_background(after, inner_rel);
+    let scan_left = search_left_rel.clamp(inner_rel.left, inner_rel.right - 1);
+    let scan_w = inner_rel.right - scan_left;
+    if scan_w <= 0 {
+        return None;
+    }
+
+    // 避开底部 1~2px 微软拼音连续/虚线下划线，防止相邻拼音字母被下划线粘连，同时完整覆盖字符本体与降部
+    let scan_y_top = inner_rel.top;
+    let scan_y_bot = (inner_rel.bottom - 2).max(scan_y_top + 1);
+
+    let mut col_changed = vec![0i32; scan_w as usize];
+    for dx in 0..scan_w {
+        let x = scan_left + dx;
+        let mut cnt = 0i32;
+        for y in scan_y_top..scan_y_bot {
+            let after_rgb = after.get_rgb(x, y);
+            let before_rgb = before.get_rgb(x, y);
+            if color_distance(after_rgb, before_rgb) >= 22.0
+                && color_distance(after_rgb, bg_color) >= 20.0
+            {
+                cnt += 1;
+            }
+        }
+        col_changed[dx as usize] = cnt;
+    }
+
+    let mut raw_spans: Vec<(i32, i32)> = Vec::new();
+    let mut cur_start: Option<i32> = None;
+    for (idx, &cnt) in col_changed.iter().enumerate() {
+        let x = scan_left + idx as i32;
+        if cnt > 0 {
+            if cur_start.is_none() {
+                cur_start = Some(x);
+            }
+        } else if let Some(s) = cur_start.take() {
+            raw_spans.push((s, x));
+        }
+    }
+    if let Some(s) = cur_start {
+        raw_spans.push((s, inner_rel.right));
+    }
+
+    // 过滤孤立闪烁光标竖条（宽 <= 2 且全高连续竖直占比 >= 0.80；小写 'l' 因上下行衬边占比明显更低不会被误杀）
+    let spans: Vec<(i32, i32)> = raw_spans
+        .into_iter()
+        .filter(|&(s, e)| {
+            if (e - s) <= 2 && (inner_rel.bottom - inner_rel.top) >= 10 {
+                let all_caret_cols = (s..e).all(|x| {
+                    longest_vertical_run_ratio(after, x, inner_rel.top, inner_rel.bottom, bg_color)
+                        >= 0.80
+                });
+                !all_caret_cols
+            } else {
+                true
+            }
+        })
+        .collect();
+
+    let first_span = *spans.first()?;
+    let last_span = *spans.last()?;
+
+    let total_changed_w = last_span.1 - first_span.0;
+    let max_single_w = (line_height * 1.45).ceil().max(12.0) as i32;
+    let max_tail_append_w = (line_height * 2.2).ceil().max(18.0) as i32;
+
+    let (sel_left, sel_right) = if total_changed_w <= max_tail_append_w {
+        // 常规行尾拼音追加（含系统自动插入分词撇号 `ni -> ni'h`）：取最后一个有效片段并钳制过宽连打片段
+        let (mut s, e) = last_span;
+        if e - s > max_single_w {
+            let keep_w = ((line_height * 0.75).round() as i32).max(4);
+            s = (e - keep_w).max(s);
+        }
+        (s, e)
+    } else {
+        // 行中插入导致右侧原有文字整体右移：仅在首个片段紧邻光标起点的单字宽范围内提取新字
+        let (s, e) = first_span;
+        if s <= scan_left + 4 && (e - s) <= max_single_w {
+            (s, e)
+        } else {
+            return None;
+        }
+    };
+
+    let span_box = ScreenRect {
+        left: sel_left,
+        top: inner_rel.top,
+        right: sel_right,
+        bottom: inner_rel.bottom,
+    };
+    extract_cell_inner(after, grab_origin, span_box, enable_bg_mask, true)
+}
+
+/// 空输入框 2D 入口区首字检测结果：包含提取出的首字单元格以及反推的首行光标基线。
+#[derive(Debug, Clone)]
+pub struct PreeditEntryMatch {
+    pub cell: CapturedCell,
+    pub anchor_x: f32,
+    pub line_top: f32,
+    pub est_line_height: f32,
+}
+
+/// 专用于「空输入框首次输入拼音且系统尚未给出光标坐标（如微信 Qt 6 空对话框）」的 2D 前后帧像素 Diff：
+/// 1. 主路径：在 2D 入口区内找出 `after` 相对 `before` 新出现的前景墨迹（天然忽略消失的占位符与闪灭光标），
+///    剔除孤立闪烁光标条后定位紧致的新字母 2D 区域并反推首行光标基线；
+/// 2. 竞态兜底（仅当主路径无差且 `allow_single_glyph_race_fallback == true`）：
+///    当首次切窗初始化 UIA 耗时导致 `before` 已包含首字母时，仅当入口区全部非光标前景紧凑在单字宽内
+///    （绝不误抓多字占位符如“输入消息”）才兜底提取该首字母。
+pub fn diff_preedit_2d_entry_from_buffers(
+    before: &RawBgraImage,
+    after: &RawBgraImage,
+    grab_origin: ScreenRect,
+    inner_rel: ScreenRect,
+    est_line_height_hint: f32,
+    allow_single_glyph_race_fallback: bool,
+    enable_bg_mask: bool,
+) -> Option<PreeditEntryMatch> {
+    if before.width != after.width
+        || before.height != after.height
+        || inner_rel.left < 0
+        || inner_rel.top < 0
+        || inner_rel.right > after.width
+        || inner_rel.bottom > after.height
+        || inner_rel.right <= inner_rel.left
+        || inner_rel.bottom <= inner_rel.top
+    {
+        return None;
+    }
+
+    let (bg_color, _) = sample_border_background(after, inner_rel);
+    let est_hint = est_line_height_hint.clamp(14.0, 48.0);
+    let w = inner_rel.right - inner_rel.left;
+    if w <= 0 {
+        return None;
+    }
+
+    let collect_non_caret_spans = |diff_mode: bool| -> Vec<(i32, i32, i32, i32)> {
+        let mut col_cnt = vec![0i32; w as usize];
+        let mut col_min_y = vec![i32::MAX; w as usize];
+        let mut col_max_y = vec![i32::MIN; w as usize];
+
+        for dx in 0..w {
+            let x = inner_rel.left + dx;
+            let mut cnt = 0i32;
+            let mut my0 = i32::MAX;
+            let mut my1 = i32::MIN;
+            for y in inner_rel.top..inner_rel.bottom {
+                let after_rgb = after.get_rgb(x, y);
+                let is_hit = if diff_mode {
+                    let before_rgb = before.get_rgb(x, y);
+                    color_distance(after_rgb, before_rgb) >= 22.0
+                        && color_distance(after_rgb, bg_color) >= 20.0
+                } else {
+                    color_distance(after_rgb, bg_color) >= 20.0
+                };
+                if is_hit {
+                    cnt += 1;
+                    my0 = my0.min(y);
+                    my1 = my1.max(y);
+                }
+            }
+            col_cnt[dx as usize] = cnt;
+            col_min_y[dx as usize] = my0;
+            col_max_y[dx as usize] = my1;
+        }
+
+        let mut spans: Vec<(i32, i32, i32, i32)> = Vec::new();
+        let mut cur: Option<(i32, i32, i32)> = None;
+        for dx in 0..w {
+            let x = inner_rel.left + dx;
+            if col_cnt[dx as usize] > 0 {
+                let my0 = col_min_y[dx as usize];
+                let my1 = col_max_y[dx as usize];
+                match cur {
+                    None => cur = Some((x, my0, my1)),
+                    Some((s, y0, y1)) => cur = Some((s, y0.min(my0), y1.max(my1))),
+                }
+            } else if let Some((s, y0, y1)) = cur.take() {
+                spans.push((s, x, y0, y1));
+            }
+        }
+        if let Some((s, y0, y1)) = cur {
+            spans.push((s, inner_rel.right, y0, y1));
+        }
+
+        // 剔除孤立闪烁光标竖条（宽 <= 2 且竖直连续墨迹贯穿接近完整行高）
+        spans
+            .into_iter()
+            .filter(|&(s, e, y0, y1)| {
+                let span_h = y1 - y0 + 1;
+                if (e - s) <= 2 && span_h >= 12 && (span_h as f32) >= est_hint * 0.82 {
+                    let all_caret = (s..e).all(|x| {
+                        longest_vertical_run_ratio(after, x, y0, y1 + 1, bg_color) >= 0.88
+                    });
+                    !all_caret
+                } else {
+                    true
+                }
+            })
+            .collect()
+    };
+
+    let build_match = |sel_left: i32, sel_right: i32, y0: i32, y1: i32| -> Option<PreeditEntryMatch> {
+        let glyph_h = (y1 - y0 + 1).max(6) as f32;
+        let est_lh = est_hint.max(glyph_h * 1.35).clamp(16.0, 44.0);
+        let line_top_rel = (y0 - (est_lh * 0.32).round() as i32).max(inner_rel.top);
+        let line_bot_rel = (line_top_rel + est_lh.round() as i32)
+            .max(y1 + 3)
+            .min(inner_rel.bottom);
+        let span_box = ScreenRect {
+            left: sel_left,
+            top: line_top_rel,
+            right: sel_right,
+            bottom: line_bot_rel,
+        };
+        let cell = extract_cell_inner(after, grab_origin, span_box, enable_bg_mask, true)?;
+        let anchor_x = cell.screen_rect.left as f32;
+        let line_top = (grab_origin.top + line_top_rel) as f32;
+        let est_line_height = (line_bot_rel - line_top_rel).max(16) as f32;
+        Some(PreeditEntryMatch {
+            cell,
+            anchor_x,
+            line_top,
+            est_line_height,
+        })
+    };
+
+    // 1. 主路径：2D 前后帧差异提取
+    let diff_spans = collect_non_caret_spans(true);
+    if !diff_spans.is_empty() {
+        let first = diff_spans[0];
+        let last = *diff_spans.last().unwrap();
+        let total_w = last.1 - first.0;
+        let max_total_w = (est_hint * 2.4).ceil().max(24.0) as i32;
+        if total_w <= max_total_w {
+            let max_single_w = (est_hint * 1.45).ceil().max(12.0) as i32;
+            let (mut s, e, y0, y1) = last;
+            if e - s > max_single_w {
+                let keep_w = ((est_hint * 0.75).round() as i32).max(4);
+                s = (e - keep_w).max(s);
+            }
+            return build_match(s, e, y0, y1);
+        }
+        return None;
+    }
+
+    // 2. 首键竞态兜底：仅当入口区全部非光标前景紧凑在单字宽内且靠近左侧起点时放行，绝不误抓多字占位符
+    if allow_single_glyph_race_fallback {
+        let fg_spans = collect_non_caret_spans(false);
+        if !fg_spans.is_empty() {
+            let min_x = fg_spans.iter().map(|s| s.0).min().unwrap_or(0);
+            let max_x = fg_spans.iter().map(|s| s.1).max().unwrap_or(0);
+            let min_y = fg_spans.iter().map(|s| s.2).min().unwrap_or(0);
+            let max_y = fg_spans.iter().map(|s| s.3).max().unwrap_or(0);
+            let total_w = max_x - min_x;
+            let total_h = max_y - min_y + 1;
+            let max_single_w = (est_hint * 1.45).ceil().max(12.0) as i32;
+            let max_single_h = (est_hint * 1.35).ceil().max(16.0) as i32;
+            let max_left_margin = (est_hint * 3.0).ceil().max(32.0) as i32;
+            if total_w >= 1
+                && total_w <= max_single_w
+                && total_h >= 4
+                && total_h <= max_single_h
+                && (min_x - inner_rel.left) <= max_left_margin
+            {
+                return build_match(min_x, max_x, min_y, max_y);
+            }
+        }
+    }
+
+    None
+}
+
 fn sample_border_background(img: &RawBgraImage, inner: ScreenRect) -> ((u8, u8, u8), f32) {
     let mut samples: Vec<(u8, u8, u8)> = Vec::new();
     let x0 = (inner.left - 3).max(0);
@@ -1082,5 +1379,320 @@ mod tests {
         let cell_lc = extract_cell_from_buffer(&img_l_caret, grab_l, inner_lc, true).unwrap();
         assert!(cell_lc.screen_rect.right <= 200 + 8);
         assert!(cell_lc.screen_rect.right >= 200 + 6);
+    }
+
+    #[test]
+    fn diff_preedit_strip_handles_frozen_caret_pinyin_caret_narrow_and_midline() {
+        let grab = ScreenRect {
+            left: 100,
+            top: 200,
+            right: 220,
+            bottom: 224,
+        };
+        let inner = ScreenRect {
+            left: 3,
+            top: 2,
+            right: 117,
+            bottom: 22,
+        };
+
+        // 1. 冻结光标行内连续打拼音 n -> ni -> ni'h（带底部连续下划线 y=20）
+        // 已有旧汉字在 x=5..16，冻结光标原点从 x=20 开始
+        let mut frame0 = make_solid_img(120, 24, (255, 255, 255));
+        for y in 6..18 {
+            for x in 5..16 {
+                set_px(&mut frame0, x, y, (20, 20, 20));
+            }
+        }
+        // 光标在 x=20 闪亮，也不影响后续识别
+        for y in 2..22 {
+            set_px(&mut frame0, 20, y, (0, 0, 0));
+        }
+
+        // frame1: 输入 'n' at x=21..27 + 底部下划线 y=20..22
+        let mut frame1 = frame0.clone();
+        // 清除旧光标模拟光标消失或被字母替代
+        for y in 2..22 {
+            set_px(&mut frame1, 20, y, (255, 255, 255));
+        }
+        for y in 8..18 {
+            for x in 21..27 {
+                set_px(&mut frame1, x, y, (25, 25, 25));
+            }
+        }
+        for x in 21..28 {
+            set_px(&mut frame1, x, 20, (80, 80, 80));
+        }
+        let cell_n = diff_preedit_strip_from_buffers(
+            &frame0,
+            &frame1,
+            grab,
+            inner,
+            20,
+            18.0,
+            true,
+        )
+        .unwrap();
+        assert_eq!(cell_n.screen_rect.left, 100 + 21);
+        assert_eq!(cell_n.screen_rect.right, 100 + 27);
+
+        // frame2: 输入 'i' at x=29..31（search_left 推进到 cell_n.right - grab.left - 1 = 26）
+        let mut frame2 = frame1.clone();
+        for y in 6..18 {
+            for x in 29..31 {
+                set_px(&mut frame2, x, y, (25, 25, 25));
+            }
+        }
+        for x in 27..32 {
+            set_px(&mut frame2, x, 20, (80, 80, 80));
+        }
+        let cell_i = diff_preedit_strip_from_buffers(
+            &frame1,
+            &frame2,
+            grab,
+            inner,
+            26,
+            18.0,
+            true,
+        )
+        .unwrap();
+        assert_eq!(cell_i.screen_rect.left, 100 + 29);
+        assert_eq!(cell_i.screen_rect.right, 100 + 31);
+
+        // frame3: 系统自动插撇号 `'` at x=32..33 并追加 'h' at x=35..41（加尾部紧贴 1px 光标 x=42）
+        let mut frame3 = frame2.clone();
+        for y in 5..9 {
+            set_px(&mut frame3, 32, y, (25, 25, 25));
+        }
+        for y in 6..18 {
+            for x in 35..41 {
+                set_px(&mut frame3, x, y, (25, 25, 25));
+            }
+        }
+        for y in 2..22 {
+            set_px(&mut frame3, 42, y, (0, 0, 0));
+        }
+        for x in 31..43 {
+            set_px(&mut frame3, x, 20, (80, 80, 80));
+        }
+        let cell_h = diff_preedit_strip_from_buffers(
+            &frame2,
+            &frame3,
+            grab,
+            inner,
+            30,
+            18.0,
+            true,
+        )
+        .unwrap();
+        // 必须跳过撇号且剥离 x=42 的全高光标，只切出 'h'
+        assert_eq!(cell_h.screen_rect.left, 100 + 35);
+        assert!(cell_h.screen_rect.right <= 100 + 42);
+        assert!(cell_h.screen_rect.right >= 100 + 41);
+
+        // 2. 纯闪烁光标闪亮或闪灭均返回 None
+        let mut blink_on = frame0.clone();
+        for y in 2..22 {
+            set_px(&mut blink_on, 50, y, (0, 0, 0));
+        }
+        assert!(
+            diff_preedit_strip_from_buffers(&frame0, &blink_on, grab, inner, 45, 18.0, true)
+                .is_none()
+        );
+        assert!(
+            diff_preedit_strip_from_buffers(&blink_on, &frame0, grab, inner, 45, 18.0, true)
+                .is_none()
+        );
+
+        // 3. 冻结光标模式下提取窄字母 'j' 与带下划线 'l'
+        let frame_jl0 = make_solid_img(120, 24, (255, 255, 255));
+        let mut frame_j = frame_jl0.clone();
+        for y in 5..7 {
+            set_px(&mut frame_j, 24, y, (20, 20, 20));
+            set_px(&mut frame_j, 25, y, (20, 20, 20));
+        }
+        for y in 9..19 {
+            set_px(&mut frame_j, 24, y, (20, 20, 20));
+            set_px(&mut frame_j, 25, y, (20, 20, 20));
+        }
+        for y in 18..20 {
+            set_px(&mut frame_j, 22, y, (20, 20, 20));
+            set_px(&mut frame_j, 23, y, (20, 20, 20));
+        }
+        let cell_j = diff_preedit_strip_from_buffers(
+            &frame_jl0,
+            &frame_j,
+            grab,
+            inner,
+            20,
+            18.0,
+            true,
+        )
+        .unwrap();
+        assert_eq!(cell_j.screen_rect.left, 100 + 22);
+        assert_eq!(cell_j.screen_rect.right, 100 + 26);
+
+        let mut frame_l = frame_jl0.clone();
+        for y in 5..18 {
+            set_px(&mut frame_l, 24, y, (20, 20, 20));
+            set_px(&mut frame_l, 25, y, (20, 20, 20));
+        }
+        for x in 20..28 {
+            set_px(&mut frame_l, x, 20, (80, 80, 80));
+        }
+        let cell_l = diff_preedit_strip_from_buffers(
+            &frame_jl0,
+            &frame_l,
+            grab,
+            inner,
+            20,
+            18.0,
+            true,
+        )
+        .unwrap();
+        assert_eq!(cell_l.screen_rect.left, 100 + 24);
+        assert_eq!(cell_l.screen_rect.right, 100 + 26);
+
+        // 4. 行中插入导致右侧原有文字整体右移：accurately pick first span near search_left
+        let mut mid_before = make_solid_img(120, 24, (255, 255, 255));
+        for k in 0..4 {
+            let x0 = 30 + k * 16;
+            for y in 6..18 {
+                for x in x0..(x0 + 12) {
+                    set_px(&mut mid_before, x, y, (20, 20, 20));
+                }
+            }
+        }
+        let mut mid_after = make_solid_img(120, 24, (255, 255, 255));
+        // 在 x=21..27 插入新拼音 'a'，右侧 4 个汉字向右平移 10px 到 40..104
+        for y in 8..18 {
+            for x in 21..27 {
+                set_px(&mut mid_after, x, y, (20, 20, 20));
+            }
+        }
+        for k in 0..4 {
+            let x0 = 40 + k * 16;
+            for y in 6..18 {
+                for x in x0..(x0 + 12) {
+                    set_px(&mut mid_after, x, y, (20, 20, 20));
+                }
+            }
+        }
+        let cell_mid = diff_preedit_strip_from_buffers(
+            &mid_before,
+            &mid_after,
+            grab,
+            inner,
+            20,
+            18.0,
+            true,
+        )
+        .unwrap();
+        assert_eq!(cell_mid.screen_rect.left, 100 + 21);
+        assert_eq!(cell_mid.screen_rect.right, 100 + 27);
+    }
+
+    #[test]
+    fn diff_preedit_2d_entry_finds_first_pinyin_in_empty_box_and_ignores_placeholder() {
+        let grab = ScreenRect {
+            left: 400,
+            top: 700,
+            right: 580,
+            bottom: 770,
+        };
+        let inner = ScreenRect {
+            left: 3,
+            top: 3,
+            right: 177,
+            bottom: 67,
+        };
+
+        // 1. 空对话框首次输入拼音 'n' at x=14..21, y=20..30 + 右侧闪烁光标 x=23, y=14..34
+        let blank = make_solid_img(180, 70, (255, 255, 255));
+        let mut with_n = blank.clone();
+        for y in 20..30 {
+            for x in 14..21 {
+                set_px(&mut with_n, x, y, (25, 25, 25));
+            }
+        }
+        for y in 14..34 {
+            set_px(&mut with_n, 23, y, (0, 0, 0));
+        }
+        let m_n = diff_preedit_2d_entry_from_buffers(
+            &blank, &with_n, grab, inner, 20.0, false, true,
+        )
+        .unwrap();
+        assert_eq!(m_n.cell.screen_rect.left, 400 + 14);
+        assert_eq!(m_n.cell.screen_rect.right, 400 + 21);
+        assert_eq!(m_n.anchor_x, (400 + 14) as f32);
+        assert!(m_n.est_line_height >= 18.0);
+
+        // 2. 空对话框首次输入窄字母 'l' at x=14..16, y=18..30（高度 12 < 20*0.82，不得被误判为光标）
+        let mut with_l = blank.clone();
+        for y in 18..30 {
+            set_px(&mut with_l, 14, y, (25, 25, 25));
+            set_px(&mut with_l, 15, y, (25, 25, 25));
+        }
+        let m_l = diff_preedit_2d_entry_from_buffers(
+            &blank, &with_l, grab, inner, 20.0, false, true,
+        )
+        .unwrap();
+        assert_eq!(m_l.cell.screen_rect.left, 400 + 14);
+        assert_eq!(m_l.cell.screen_rect.right, 400 + 16);
+
+        // 3. 原空框有浅灰多字占位符 "输入消息" at x=14..90，输入 'n' 后占位符消失、仅出现 'n'
+        let mut with_placeholder = blank.clone();
+        for k in 0..4 {
+            let x0 = 14 + k * 18;
+            for y in 18..32 {
+                for x in x0..(x0 + 14) {
+                    set_px(&mut with_placeholder, x, y, (170, 170, 170));
+                }
+            }
+        }
+        let m_ph = diff_preedit_2d_entry_from_buffers(
+            &with_placeholder,
+            &with_n,
+            grab,
+            inner,
+            20.0,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(m_ph.cell.screen_rect.left, 400 + 14);
+        assert_eq!(m_ph.cell.screen_rect.right, 400 + 21);
+
+        // 4. 纯闪烁光标闪亮或闪灭均返回 None
+        let mut only_caret = blank.clone();
+        for y in 14..34 {
+            set_px(&mut only_caret, 14, y, (0, 0, 0));
+        }
+        assert!(diff_preedit_2d_entry_from_buffers(
+            &blank, &only_caret, grab, inner, 20.0, true, true
+        )
+        .is_none());
+        assert!(diff_preedit_2d_entry_from_buffers(
+            &only_caret, &blank, grab, inner, 20.0, true, true
+        )
+        .is_none());
+
+        // 5. 首键竞态兜底：before == after 且仅有单字母 'n' 时成功提取；但若有多字占位符则严格返回 None
+        let m_race = diff_preedit_2d_entry_from_buffers(
+            &with_n, &with_n, grab, inner, 20.0, true, true,
+        )
+        .unwrap();
+        assert_eq!(m_race.cell.screen_rect.left, 400 + 14);
+        assert_eq!(m_race.cell.screen_rect.right, 400 + 21);
+        assert!(diff_preedit_2d_entry_from_buffers(
+            &with_placeholder,
+            &with_placeholder,
+            grab,
+            inner,
+            20.0,
+            true,
+            true,
+        )
+        .is_none());
     }
 }

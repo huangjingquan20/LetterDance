@@ -36,6 +36,8 @@ pub enum KeyPayload {
     SpaceOrCommit,
     /// 退格、删除、方向/导航键、Esc、Tab 或组合快捷键：立即撤除活跃遮罩并更新基线。
     Cancel,
+    /// 内部优雅退出信号，用于立即唤醒并终止后台定位线程。
+    Shutdown,
 }
 
 /// 推入后台通道的瞬时按键事件。

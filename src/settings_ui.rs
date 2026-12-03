@@ -23,11 +23,13 @@ use windows::Win32::UI::Controls::{
     TB_THUMBPOSITION, TRACKBAR_CLASSW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, IsWindow,
-    RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowPos, SetWindowTextW, ShowWindow,
-    BS_PUSHBUTTON, HWND_TOP, SW_RESTORE, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC,
-    WM_HSCROLL, WM_NCDESTROY, WM_SETFONT, WM_USER, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
+    AdjustWindowRectEx, BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    GetCursorPos, IsWindow, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowPos,
+    SetWindowTextW, ShowWindow, BS_PUSHBUTTON, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_HSCROLL,
+    WM_NCDESTROY, WM_SETFONT, WM_USER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_TOPMOST,
     WS_EX_WINDOWEDGE, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
@@ -36,6 +38,7 @@ use crate::win_raii::{current_module_instance, OwnedFont};
 
 const SETTINGS_CLASS_NAME: PCWSTR = w!("LetterDanceSettingsClass");
 const TBM_GETPOS_MSG: u32 = WM_USER;
+const IDCANCEL_ID: usize = 2;
 const SS_LEFT_STYLE: u32 = 0x0000;
 const SS_RIGHT_STYLE: u32 = 0x0002;
 
@@ -70,6 +73,63 @@ thread_local! {
     static CONTROLS_INIT: RefCell<bool> = const { RefCell::new(false) };
 }
 
+/// 打开设置小窗；若已打开则置顶并置前显示（独立函数避免持有 `AppContext` 借用）。
+pub fn open_or_focus_settings(config: Arc<RwLock<Config>>, config_path: PathBuf) {
+    let existing = SETTINGS_STATE
+        .with(|slot| slot.borrow().as_ref().map(|s| s.hwnd))
+        .filter(|&hwnd| {
+            // SAFETY: 检查当前线程创建的设置窗口句柄是否仍有效。
+            unsafe { IsWindow(hwnd).as_bool() }
+        });
+    if let Some(hwnd) = existing {
+        // SAFETY: 若当前仍为有效窗口，恢复并置顶置前。
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+        }
+        return;
+    }
+
+    ensure_common_controls_initialized();
+    if let Ok(state) = create_settings_window(Arc::clone(&config), config_path) {
+        let hwnd = state.hwnd;
+        let first_slider = state.slider_duration;
+        let cfg_snapshot = config.read().ok().map(|g| g.clone());
+        SETTINGS_STATE.with(|slot| {
+            if let Some(ref cfg) = cfg_snapshot {
+                sync_controls_to_config(&state, cfg);
+            }
+            *slot.borrow_mut() = Some(state);
+        });
+        // SAFETY: 显示置顶设置窗口并设焦点至首个滑块，支持立即用 Esc/Tab/方向键操作。
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(first_slider);
+        }
+    }
+}
+
 /// 设置小窗生命周期管理器（由主线程 `AppContext` 持有）。
 pub struct SettingsWindowManager {
     config: Arc<RwLock<Config>>,
@@ -90,35 +150,13 @@ impl SettingsWindowManager {
         });
     }
 
-    /// 打开设置小窗；若已打开则置前显示。
-    pub fn open_or_focus(&self) {
+    /// 返回当前打开且有效的设置窗口句柄（供主消息循环调用 `IsDialogMessageW` 处理键盘导航）。
+    pub fn active_hwnd(&self) -> Option<HWND> {
         let existing = SETTINGS_STATE.with(|slot| slot.borrow().as_ref().map(|s| s.hwnd));
-        if let Some(hwnd) = existing {
-            // SAFETY: 若当前仍为有效窗口，恢复并置前。
-            unsafe {
-                if IsWindow(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                    let _ = SetForegroundWindow(hwnd);
-                    return;
-                }
-            }
-        }
-
-        ensure_common_controls_initialized();
-        if let Ok(state) =
-            create_settings_window(Arc::clone(&self.config), self.config_path.clone())
-        {
-            let hwnd = state.hwnd;
-            SETTINGS_STATE.with(|slot| {
-                *slot.borrow_mut() = Some(state);
-            });
-            self.sync_from_config();
-            // SAFETY: 显示设置窗口并置前。
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_SHOW);
-                let _ = SetForegroundWindow(hwnd);
-            }
-        }
+        existing.filter(|&hwnd| {
+            // SAFETY: 检查当前线程创建的设置窗口句柄是否仍有效。
+            unsafe { IsWindow(hwnd).as_bool() }
+        })
     }
 
     /// 外部通过托盘菜单重载配置时，同步刷新设置窗内滑块显示。
@@ -191,7 +229,7 @@ fn create_settings_window(
     }
 
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    let ex_style = WS_EX_WINDOWEDGE;
+    let ex_style = WS_EX_WINDOWEDGE | WS_EX_TOPMOST;
 
     let (center_x, center_y) = get_active_monitor_center();
     // SAFETY: 创建固定大小原生设置小窗。
@@ -231,11 +269,11 @@ fn create_settings_window(
     }
     let outer_w = win_rect.right - win_rect.left;
     let outer_h = win_rect.bottom - win_rect.top;
-    // SAFETY: 居中并调整到精确 DPI 缩放尺寸。
+    // SAFETY: 居中并调整到精确 DPI 缩放尺寸与置顶 Z 序。
     unsafe {
         let _ = SetWindowPos(
             hwnd,
-            HWND_TOP,
+            HWND_TOPMOST,
             center_x - outer_w / 2,
             center_y - outer_h / 2,
             outer_w,
@@ -280,6 +318,7 @@ fn create_settings_window(
         font.hfont(),
         "动画时长",
         y,
+        px(4),
         label_x,
         label_w,
         ctrl_x,
@@ -301,6 +340,7 @@ fn create_settings_window(
         font.hfont(),
         "上浮距离",
         y,
+        px(4),
         label_x,
         label_w,
         ctrl_x,
@@ -322,6 +362,7 @@ fn create_settings_window(
         font.hfont(),
         "水平抖动幅度",
         y,
+        px(4),
         label_x,
         label_w,
         ctrl_x,
@@ -343,6 +384,7 @@ fn create_settings_window(
         font.hfont(),
         "旋转抖动角度",
         y,
+        px(4),
         label_x,
         label_w,
         ctrl_x,
@@ -404,6 +446,7 @@ fn create_slider_row(
     hfont: windows::Win32::Graphics::Gdi::HFONT,
     title: &str,
     y: i32,
+    label_y_offset: i32,
     label_x: i32,
     label_w: i32,
     ctrl_x: i32,
@@ -418,7 +461,7 @@ fn create_slider_row(
     tic_freq: i32,
 ) -> windows::core::Result<(HWND, HWND)> {
     let hinstance = current_module_instance();
-    create_label(parent, hfont, label_x, y + 4, label_w, h, title);
+    create_label(parent, hfont, label_x, y + label_y_offset, label_w, h, title);
 
     // SAFETY: 创建原生 Trackbar 滑块控件，父窗口销毁时自动销毁子控件。
     let slider = unsafe {
@@ -448,7 +491,17 @@ fn create_slider_row(
         let _ = SendMessageW(slider, TBM_SETPAGESIZE, WPARAM(0), LPARAM(2));
     }
 
-    let val_label = create_static_with_id(parent, hfont, val_x, y + 4, val_w, h, val_id, "", true)?;
+    let val_label = create_static_with_id(
+        parent,
+        hfont,
+        val_x,
+        y + label_y_offset,
+        val_w,
+        h,
+        val_id,
+        "",
+        true,
+    )?;
     Ok((slider, val_label))
 }
 
@@ -674,8 +727,8 @@ unsafe extern "system" fn settings_wnd_proc(
                 return LRESULT(0);
             }
 
-            if cmd_id == IDC_BTN_CLOSE {
-                // SAFETY: 销毁设置小窗。
+            if cmd_id == IDC_BTN_CLOSE || cmd_id == IDCANCEL_ID {
+                // SAFETY: 点击关闭按钮或按下 Esc (`IDCANCEL`) 销毁设置小窗。
                 unsafe {
                     let _ = DestroyWindow(hwnd);
                 }

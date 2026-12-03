@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, GetCursorPos, PostMessageW,
     RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, ICONINFO, MF_CHECKED,
     MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
+    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
 };
 
 use crate::config::{Config, PerformanceTier};
@@ -111,8 +111,9 @@ impl TrayManager {
         }
     }
 
-    /// 在鼠标位置弹出 Win32 原生右键上下文菜单。
-    pub fn show_context_menu(&self, cfg: &Config, autostart: bool) -> Result<()> {
+    /// 使用 `TPM_RETURNCMD` 在鼠标位置同步弹出 Win32 原生右键菜单并返回所选命令 ID（取消返回 0），
+    /// 无需在持锁状态下回调 `WM_COMMAND`。
+    pub fn show_tray_context_menu(hwnd: HWND, cfg: &Config, autostart: bool) -> Result<u16> {
         // SAFETY: `CreatePopupMenu` 创建菜单并交由 `OwnedMenu` 保证销毁。
         let menu = OwnedMenu(unsafe { CreatePopupMenu()? });
         // SAFETY: 性能档位子菜单在挂载至父菜单后由父菜单统一接管销毁。
@@ -191,31 +192,36 @@ impl TrayManager {
 
         let mut pt = POINT::default();
         // SAFETY: 读取当前鼠标物理坐标作为弹出菜单锚点。
-        unsafe {
+        let selected_cmd = unsafe {
             let _ = GetCursorPos(&mut pt);
             // Win32 规范：弹出托盘菜单前需先将隐藏窗口设为前台，否则点击菜单外区域无法自动收起。
-            let _ = SetForegroundWindow(self.hwnd);
-            let _ = TrackPopupMenu(
+            let _ = SetForegroundWindow(hwnd);
+            let ret = TrackPopupMenu(
                 menu.0,
-                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
                 pt.x,
                 pt.y,
                 0,
-                self.hwnd,
+                hwnd,
                 None,
             );
             // Win32 规范：紧随 `TrackPopupMenu` 后投递 `WM_NULL`，防止二次右键响应迟滞。
-            let _ = PostMessageW(self.hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-        }
+            let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+            if ret.0 > 0 {
+                ret.0 as u16
+            } else {
+                0
+            }
+        };
 
-        Ok(())
+        Ok(selected_cmd)
     }
 
     fn build_nid(&self, enabled: bool) -> NOTIFYICONDATAW {
         let tip = if enabled {
-            "LetterDance - 左键调节参数 / 右键打开菜单 (Ctrl+Alt+Shift+K)"
+            "LetterDance - 左键设置 / 中键暂停 / 右键菜单 (Ctrl+Alt+Shift+K)"
         } else {
-            "LetterDance - 已暂停 (左键调节参数)"
+            "LetterDance - 已暂停 (左键设置 / 中键恢复)"
         };
 
         // 先填充局部 UTF-16 数组再整体赋值给 `nid.szTip`，避免 packed struct 字段引用对齐错误 (E0793)。
@@ -256,12 +262,27 @@ impl Drop for TrayManager {
     }
 }
 
-/// 使用系统默认文本编辑器打开 `config.toml`。
+/// 使用系统默认编辑器打开 `config.toml`；若 Windows 未关联 `.toml` 扩展名则自动回退到记事本打开。
 pub fn open_config_file(path: &Path) {
+    if !path.exists() {
+        let _ = Config::default().save_to(&path.to_path_buf());
+    }
     let path_h = HSTRING::from(path.as_os_str());
-    // SAFETY: 调用 `ShellExecuteW("open")` 启动默认关联编辑器，只读路径参数安全。
-    unsafe {
-        let _ = ShellExecuteW(None, w!("open"), &path_h, None, None, SW_SHOWNORMAL);
+    // SAFETY: 优先用系统关联打开 `config.toml`；按 Win32 `ShellExecuteW` 规范返回值 <= 32 表示失败（如无关联 31）。
+    let res = unsafe { ShellExecuteW(None, w!("open"), &path_h, None, None, SW_SHOWNORMAL) };
+    if (res.0 as isize) <= 32 {
+        let quoted_arg = HSTRING::from(format!("\"{}\"", path.display()));
+        // SAFETY: 未关联 `.toml` 时回退调用系统记事本直接编辑该配置文件。
+        unsafe {
+            let _ = ShellExecuteW(
+                None,
+                w!("open"),
+                w!("notepad.exe"),
+                &quoted_arg,
+                None,
+                SW_SHOWNORMAL,
+            );
+        }
     }
 }
 

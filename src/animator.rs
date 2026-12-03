@@ -164,7 +164,7 @@ impl Animator {
     /// 批量注入新字符粒子：
     /// - 常规逐字输入 (`is_ime_commit == false`)：池硬上限为 `MAX_CONCURRENT_GLYPHS` (3)，并拒绝覆盖 30s 内同位置已打完的旧字；
     /// - 拼音转中文整词提交 (`is_ime_commit == true`)：先清除同排起点之后残留的拼音粒子与冷却记录，
-    ///   再按 `MAX_IME_COMMIT_GLYPHS` (6) 上限压缩总错峰时长 (`<= 80ms`) 全量播放新上屏的中文字符。
+    ///   再按 `MAX_IME_COMMIT_GLYPHS` (8) 上限令所有新上屏中文字符以 `delay_s = 0` 且统一方向同步一起浮一次。
     pub fn spawn_batch(
         &mut self,
         batch: Vec<SpawnGlyphEvent>,
@@ -192,11 +192,7 @@ impl Animator {
         let keep_start = batch.len().saturating_sub(max_cap);
         let kept = &batch[keep_start..];
         let base_delay_ms = kept.first().map(|e| e.delay_ms).unwrap_or(0);
-        let commit_step_ms = if is_ime_commit && kept.len() > 1 {
-            cfg.stagger_ms.min(80 / (kept.len() as u32 - 1))
-        } else {
-            cfg.stagger_ms
-        };
+        let batch_dir_sign = if self.next_id % 2 == 0 { 1.0 } else { -1.0 };
 
         let first = &kept[0];
         if let Some(last) = self.particles.last() {
@@ -243,9 +239,15 @@ impl Animator {
 
             let id = self.next_id;
             self.next_id = self.next_id.wrapping_add(1).max(1);
-            let dir_sign = if id % 2 == 0 { 1.0 } else { -1.0 };
+            let dir_sign = if is_ime_commit {
+                batch_dir_sign
+            } else if id % 2 == 0 {
+                1.0
+            } else {
+                -1.0
+            };
             let rel_delay_ms = if is_ime_commit {
-                (idx as u32) * commit_step_ms
+                0
             } else {
                 ev.delay_ms
                     .saturating_sub(base_delay_ms)
@@ -529,7 +531,8 @@ mod tests {
     #[test]
     fn ime_commit_clears_pinyin_and_animates_all_chinese_chars() {
         let mut animator = Animator::new();
-        let cfg = Config::default();
+        let mut cfg = Config::default();
+        cfg.jitter_amplitude = 2.0;
         let t0 = Instant::now();
 
         // 左侧先有一个紧邻新词边界的已输入旧字 '好' at x=86..100 (right == 100 == commit_min_left)
@@ -554,11 +557,21 @@ mod tests {
             .collect();
         animator.spawn_batch(commit_batch, true, &cfg, t_commit);
 
-        // 所有残留拼音已被清空，4 个汉字全部进入动画池；左侧紧邻旧字 '好' 因常规 MAX_CONCURRENT_GLYPHS=3 淘汰已从活跃池移除，
-        // 但其 30s 冷却保护仍在！
-        let snaps = animator.snapshots(t_commit + Duration::from_millis(5));
+        // 所有残留拼音已被清空，4 个汉字全部进入动画池且 delay_s == 0.0 同步一起上浮
+        assert_eq!(animator.active_count(), 4);
+        assert!(animator.particles.iter().all(|p| p.delay_s == 0.0));
+        let snaps = animator.snapshots(t_commit + Duration::from_millis(20));
         let rendered: Vec<char> = snaps.iter().filter_map(|s| s.fallback_char).collect();
         assert_eq!(rendered, vec!['心', '理', '咨', '询']);
+        let first_dy = snaps[0].dy;
+        let first_dx = snaps[0].dx;
+        let first_alpha = snaps[0].alpha;
+        assert!(snaps.iter().all(|s| {
+            (s.dy - first_dy).abs() < 1e-4
+                && (s.dx - first_dx).abs() < 1e-4
+                && (s.alpha - first_alpha).abs() < 1e-4
+                && s.alpha > 0.0
+        }));
 
         // 左侧紧邻旧字 '好' (x=86..100) 仍处于 30s 冷却保护期，绝不会因本次上屏而解除防重
         animator.spawn_batch(
@@ -576,18 +589,18 @@ mod tests {
             Vec::<char>::new()
         );
 
-        // 一次提交 6 字长词（MAX_IME_COMMIT_GLYPHS = 6）时，总错峰总延迟被压缩在 <= 80ms 内（300ms 时已全部落定）
+        // 一次提交 8 字长词（MAX_IME_COMMIT_GLYPHS = 8）时，所有 8 字 `delay_s == 0.0` 同步一起浮一次并在 225ms 后全部落定清空
         let t_long = t0 + Duration::from_secs(2);
-        let long_batch: Vec<_> = ['今', '天', '天', '气', '真', '好']
+        let long_batch: Vec<_> = ['今', '天', '天', '气', '真', '的', '很', '好']
             .iter()
             .enumerate()
             .map(|(i, &ch)| make_glyph_event(200 + (i as i32) * 18, 200, (i as u32) * 26, ch))
             .collect();
         animator.spawn_batch(long_batch, true, &cfg, t_long);
-        assert_eq!(animator.active_count(), 6);
-        assert!(animator.particles[5].delay_s <= 0.081);
+        assert_eq!(animator.active_count(), 8);
+        assert!(animator.particles.iter().all(|p| p.delay_s == 0.0));
         assert!(animator
-            .snapshots(t_long + Duration::from_millis(305))
+            .snapshots(t_long + Duration::from_millis(225))
             .is_empty());
     }
 }

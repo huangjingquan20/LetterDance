@@ -23,7 +23,7 @@ mod win_raii;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
@@ -34,11 +34,12 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::UI::Shell::NIN_SELECT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MsgWaitForMultipleObjects,
-    PeekMessageW, PostQuitMessage, RegisterClassExW, TranslateMessage, MSG, PM_REMOVE,
-    QS_ALLINPUT, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSEXW,
-    WS_OVERLAPPED,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, IsDialogMessageW,
+    MsgWaitForMultipleObjects, PeekMessageW, PostQuitMessage, RegisterClassExW, TranslateMessage,
+    MSG, PM_REMOVE, QS_ALLINPUT, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MBUTTONUP, WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 use animator::Animator;
@@ -46,7 +47,7 @@ use caret_locator::{CaretLocatorHandle, OverlayCommand};
 use config::{is_autostart_enabled, set_autostart, Config, PerformanceTier};
 use input_hook::InputHookHandle;
 use overlay::OverlayRenderer;
-use settings_ui::SettingsWindowManager;
+use settings_ui::{open_or_focus_settings, SettingsWindowManager};
 use tray::{
     open_config_file, TrayManager, CMD_EXIT, CMD_OPEN_CONFIG, CMD_OPEN_SETTINGS,
     CMD_RELOAD_CONFIG, CMD_TIER_BALANCED, CMD_TIER_ECO, CMD_TIER_HIGH, CMD_TOGGLE_AUTOSTART,
@@ -55,6 +56,9 @@ use tray::{
 use win_raii::{current_module_instance, OwnedHandle, OwnedWindow};
 
 const CONTROL_CLASS_NAME: PCWSTR = w!("LetterDanceControlClass");
+/// Win32 Shell `NIN_KEYSELECT` (`NIN_SELECT | NINF_KEY = WM_USER + 1`)。
+const NIN_KEYSELECT_MSG: u32 = NIN_SELECT + 1;
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
 struct AppContext {
     config: Arc<RwLock<Config>>,
@@ -188,6 +192,9 @@ fn main() {
         Err(_) => return,
     };
     let tray = TrayManager::new(control_hwnd.hwnd(), initial_enabled).ok();
+    if let Some(ref t) = tray {
+        TASKBAR_CREATED_MSG.store(t.taskbar_created_msg(), Ordering::Release);
+    }
 
     let settings = SettingsWindowManager::new(Arc::clone(&shared_cfg), config_path.clone());
 
@@ -211,6 +218,7 @@ fn main() {
     let (cmd_tx, cmd_rx) = crossbeam_channel::bounded::<OverlayCommand>(128);
 
     let mut locator_handle = match CaretLocatorHandle::start(
+        key_tx.clone(),
         key_rx,
         cmd_tx,
         Arc::clone(&shared_cfg),
@@ -267,10 +275,17 @@ fn run_main_event_loop(ctx: &Rc<RefCell<AppContext>>, cmd_rx: &Receiver<OverlayC
             if !has_msg {
                 break;
             }
-            // SAFETY: 翻译与分发系统窗口消息至 `control_wnd_proc`。
-            unsafe {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+            let dialog_hwnd = ctx.borrow().settings.active_hwnd();
+            // SAFETY: 若设置小窗已打开，优先由 `IsDialogMessageW` 处理 Esc / Tab / Enter / 方向键等对话框按键。
+            let handled_by_dialog = dialog_hwnd
+                .map(|sh| unsafe { IsDialogMessageW(sh, &msg) }.as_bool())
+                .unwrap_or(false);
+            if !handled_by_dialog {
+                // SAFETY: 翻译与分发系统窗口消息至 `control_wnd_proc`。
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
             }
         } else {
             // 活跃态：非阻塞处理当前积压的 Win32 消息。
@@ -280,10 +295,17 @@ fn run_main_event_loop(ctx: &Rc<RefCell<AppContext>>, cmd_rx: &Receiver<OverlayC
                     ctx.borrow_mut().should_quit = true;
                     break;
                 }
-                // SAFETY: 标准消息派发。
-                unsafe {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+                let dialog_hwnd = ctx.borrow().settings.active_hwnd();
+                // SAFETY: 同上，优先交由设置小窗消费键盘导航消息。
+                let handled_by_dialog = dialog_hwnd
+                    .map(|sh| unsafe { IsDialogMessageW(sh, &msg) }.as_bool())
+                    .unwrap_or(false);
+                if !handled_by_dialog {
+                    // SAFETY: 标准消息派发。
+                    unsafe {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
                 }
             }
             if ctx.borrow().should_quit {
@@ -340,6 +362,39 @@ fn drain_overlay_commands(ctx: &Rc<RefCell<AppContext>>, cmd_rx: &Receiver<Overl
     }
 }
 
+fn dispatch_menu_command(rc: &Rc<RefCell<AppContext>>, cmd_id: u16) -> bool {
+    match cmd_id {
+        CMD_TOGGLE_ENABLED => rc.borrow_mut().toggle_enabled(),
+        CMD_OPEN_SETTINGS => {
+            // 先释放 `AppContext` 借用后再创建/置前设置窗口，防止 `WM_ACTIVATE`/`WM_KILLFOCUS` 同步回流触发 `RefCell` 重入崩溃。
+            let (cfg, path) = {
+                let state = rc.borrow();
+                (Arc::clone(&state.config), state.config_path.clone())
+            };
+            open_or_focus_settings(cfg, path);
+        }
+        CMD_TIER_HIGH => rc.borrow_mut().set_tier(PerformanceTier::High),
+        CMD_TIER_BALANCED => rc.borrow_mut().set_tier(PerformanceTier::Balanced),
+        CMD_TIER_ECO => rc.borrow_mut().set_tier(PerformanceTier::Eco),
+        CMD_OPEN_CONFIG => {
+            let path = rc.borrow().config_path.clone();
+            open_config_file(&path);
+        }
+        CMD_RELOAD_CONFIG => rc.borrow_mut().reload_config(),
+        CMD_TOGGLE_AUTOSTART => {
+            let current = is_autostart_enabled();
+            let _ = set_autostart(!current);
+        }
+        CMD_EXIT => {
+            rc.borrow_mut().should_quit = true;
+            // SAFETY: 请求退出当前线程消息循环。
+            unsafe { PostQuitMessage(0) };
+        }
+        _ => return false,
+    }
+    true
+}
+
 unsafe extern "system" fn control_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -353,13 +408,8 @@ unsafe extern "system" fn control_wnd_proc(
             return;
         };
 
-        // 检查是否收到 Explorer 重建任务栏广播
-        let taskbar_msg = rc
-            .borrow()
-            .tray
-            .as_ref()
-            .map(|t| t.taskbar_created_msg())
-            .unwrap_or(0);
+        // 无锁检查 Explorer 重建任务栏广播，避免 `WM_ACTIVATE`/`WM_KILLFOCUS` 等消息借用 `RefCell`。
+        let taskbar_msg = TASKBAR_CREATED_MSG.load(Ordering::Acquire);
         if taskbar_msg != 0 && msg == taskbar_msg {
             let mut state = rc.borrow_mut();
             let enabled = state.enabled_flag.load(Ordering::Acquire);
@@ -373,15 +423,31 @@ unsafe extern "system" fn control_wnd_proc(
         match msg {
             WM_APP_TRAY => {
                 let mouse_msg = (lparam.0 as u32) & 0xFFFF;
-                if mouse_msg == WM_LBUTTONUP {
-                    rc.borrow().settings.open_or_focus();
+                if mouse_msg == WM_LBUTTONUP
+                    || mouse_msg == WM_LBUTTONDBLCLK
+                    || mouse_msg == NIN_SELECT
+                    || mouse_msg == NIN_KEYSELECT_MSG
+                {
+                    let (cfg, path) = {
+                        let state = rc.borrow();
+                        (Arc::clone(&state.config), state.config_path.clone())
+                    };
+                    open_or_focus_settings(cfg, path);
                     handled = true;
-                } else if mouse_msg == WM_RBUTTONUP {
-                    let state = rc.borrow();
-                    let cfg = state.config.read().expect("config lock poisoned").clone();
-                    let autostart = is_autostart_enabled();
-                    if let Some(ref tray) = state.tray {
-                        let _ = tray.show_context_menu(&cfg, autostart);
+                } else if mouse_msg == WM_MBUTTONUP {
+                    rc.borrow_mut().toggle_enabled();
+                    handled = true;
+                } else if mouse_msg == WM_RBUTTONUP || mouse_msg == WM_CONTEXTMENU {
+                    // 先复制所需状态并立刻释放 `RefCell` 借用，防止弹出菜单消息循环期间触发热键重入崩溃。
+                    let (cfg, autostart) = {
+                        let state = rc.borrow();
+                        let cfg = state.config.read().expect("config lock poisoned").clone();
+                        (cfg, is_autostart_enabled())
+                    };
+                    if let Ok(cmd_id) = TrayManager::show_tray_context_menu(hwnd, &cfg, autostart) {
+                        if cmd_id != 0 {
+                            let _ = dispatch_menu_command(&rc, cmd_id);
+                        }
                     }
                     handled = true;
                 }
@@ -394,27 +460,7 @@ unsafe extern "system" fn control_wnd_proc(
             }
             WM_COMMAND => {
                 let cmd_id = (wparam.0 & 0xFFFF) as u16;
-                let mut state = rc.borrow_mut();
-                match cmd_id {
-                    CMD_TOGGLE_ENABLED => state.toggle_enabled(),
-                    CMD_OPEN_SETTINGS => state.settings.open_or_focus(),
-                    CMD_TIER_HIGH => state.set_tier(PerformanceTier::High),
-                    CMD_TIER_BALANCED => state.set_tier(PerformanceTier::Balanced),
-                    CMD_TIER_ECO => state.set_tier(PerformanceTier::Eco),
-                    CMD_OPEN_CONFIG => open_config_file(&state.config_path),
-                    CMD_RELOAD_CONFIG => state.reload_config(),
-                    CMD_TOGGLE_AUTOSTART => {
-                        let current = is_autostart_enabled();
-                        let _ = set_autostart(!current);
-                    }
-                    CMD_EXIT => {
-                        state.should_quit = true;
-                        // SAFETY: 请求退出当前线程消息循环。
-                        unsafe { PostQuitMessage(0) };
-                    }
-                    _ => return,
-                }
-                handled = true;
+                handled = dispatch_menu_command(&rc, cmd_id);
             }
             WM_APP_WAKE => {
                 handled = true;

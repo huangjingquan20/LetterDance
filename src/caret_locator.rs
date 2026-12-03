@@ -11,6 +11,7 @@
 //!    - **兜底**：若抓屏不可用但明确知道单字符与光标位置，则回退为干净 DirectWrite 上浮。
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -31,8 +32,9 @@ use windows::Win32::UI::Accessibility::{
     AccessibleObjectFromWindow, CUIAutomation, IAccessible, IUIAutomation, IUIAutomationElement,
     IUIAutomationTextPattern, IUIAutomationTextPattern2, IUIAutomationTextRange,
     IUIAutomationValuePattern, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
-    TextUnit_Character, UIA_ComboBoxControlTypeId, UIA_EditControlTypeId, UIA_TextPattern2Id,
-    UIA_TextPatternId, UIA_ValuePatternId,
+    TextUnit_Character, UIA_ComboBoxControlTypeId, UIA_CustomControlTypeId,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_GroupControlTypeId,
+    UIA_PaneControlTypeId, UIA_TextPattern2Id, UIA_TextPatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
@@ -45,7 +47,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::capture::{
-    capture_and_segment_strip, capture_single_char_cell, CapturedGlyph, ScreenRect,
+    capture_and_segment_strip, capture_screen_bgra, capture_single_char_cell,
+    diff_preedit_2d_entry_from_buffers, diff_preedit_strip_from_buffers, CapturedGlyph,
+    RawBgraImage, ScreenRect,
 };
 use crate::config::{
     Config, PasswordMaskMode, MAX_CONCURRENT_GLYPHS, MAX_IME_COMMIT_GLYPHS,
@@ -117,37 +121,62 @@ struct FocusSession {
     prev_tail: Vec<char>,
     has_uia_text: bool,
     prev_caret: Option<CaretRect>,
+    prev_gui_caret: Option<CaretRect>,
     composition_anchor_caret: Option<CaretRect>,
+    preedit_visual_right: Option<i32>,
+    last_preedit_strip: Option<(ScreenRect, RawBgraImage)>,
     updated_at: Instant,
 }
 
 /// 光标定位后台线程句柄。
 pub struct CaretLocatorHandle {
+    shutdown: Arc<AtomicBool>,
+    wake_tx: Sender<KeyInputEvent>,
     join_handle: Option<JoinHandle<()>>,
 }
 
 impl CaretLocatorHandle {
     /// 启动独立 MTA COM 光标定位线程。
     pub fn start(
+        key_tx: Sender<KeyInputEvent>,
         key_rx: Receiver<KeyInputEvent>,
         cmd_tx: Sender<OverlayCommand>,
         config: Arc<RwLock<Config>>,
         wake_hwnd_raw: isize,
         wake_msg: u32,
     ) -> Result<Self, String> {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_clone = Arc::clone(&shutdown);
         let join_handle = thread::Builder::new()
             .name("letterdance-caret-locator".to_string())
             .spawn(move || {
-                locator_thread_loop(key_rx, cmd_tx, config, wake_hwnd_raw, wake_msg);
+                locator_thread_loop(
+                    key_rx,
+                    cmd_tx,
+                    config,
+                    wake_hwnd_raw,
+                    wake_msg,
+                    shutdown_clone,
+                );
             })
             .map_err(|e| format!("无法创建光标定位线程: {e}"))?;
 
         Ok(Self {
+            shutdown,
+            wake_tx: key_tx,
             join_handle: Some(join_handle),
         })
     }
 
     pub fn stop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        let _ = self.wake_tx.try_send(KeyInputEvent {
+            payload: KeyPayload::Shutdown,
+            fg_hwnd: 0,
+            fg_tid: 0,
+            is_vk_packet: false,
+            timestamp: Instant::now(),
+        });
         if let Some(handle) = self.join_handle.take() {
             let _ = handle.join();
         }
@@ -166,6 +195,7 @@ fn locator_thread_loop(
     config: Arc<RwLock<Config>>,
     wake_hwnd_raw: isize,
     wake_msg: u32,
+    shutdown: Arc<AtomicBool>,
 ) {
     // UIA 客户端必须运行在 MTA（多线程套间）中。
     let _com_guard = match ComGuard::init_mta() {
@@ -183,6 +213,9 @@ fn locator_thread_loop(
     let mut session: Option<FocusSession> = None;
 
     while let Ok(first_ev) = key_rx.recv() {
+        if shutdown.load(Ordering::Acquire) || first_ev.payload == KeyPayload::Shutdown {
+            break;
+        }
         if first_ev.timestamp.elapsed() > Duration::from_millis(STALE_KEY_EVENT_MS) {
             continue;
         }
@@ -215,13 +248,42 @@ fn locator_thread_loop(
         }
 
         // 若是首次聚焦该窗口或会话已陈旧，趁目标应用还未重绘完毕前尽早记录初始基线
+        let switched_window = session
+            .as_ref()
+            .map(|s| s.hwnd != first_ev.fg_hwnd)
+            .unwrap_or(false);
         let need_seed = match session.as_ref() {
             Some(s) => s.hwnd != first_ev.fg_hwnd || s.updated_at.elapsed() > Duration::from_secs(30),
             None => true,
         };
+        let mut seeded_elem: Option<IUIAutomationElement> = None;
         if need_seed {
-            refresh_session_baseline(uia.as_ref(), fg_hwnd, first_ev.fg_tid, &mut session);
+            if switched_window {
+                send_cmd(&cmd_tx, OverlayCommand::CancelAll, wake_hwnd_raw, wake_msg);
+            }
+            seeded_elem =
+                refresh_session_baseline(uia.as_ref(), fg_hwnd, first_ev.fg_tid, &mut session);
         }
+
+        // 若正处于 CJK 键盘布局且开启了拼音动效，在目标应用绘字之前先拍下预编辑基准区域：
+        // - 已有光标时拍 1D 行带（LineStrip）；
+        // - 微信 Qt 6 空对话框尚无光标坐标时拍左上 2D 入口区（EmptyBoxEntry），首字识别后自动反推光标锚点。
+        let pre_key_strip = if cfg.ime_show_pinyin
+            && !first_ev.is_vk_packet
+            && matches!(first_ev.payload, KeyPayload::Char(ch) if is_pinyin_char(ch))
+            && is_cjk_keyboard_layout(first_ev.fg_tid)
+        {
+            capture_preedit_baseline_for_session(
+                uia.as_ref(),
+                fg_hwnd,
+                first_ev.fg_tid,
+                seeded_elem.as_ref(),
+                need_seed,
+                &mut session,
+            )
+        } else {
+            None
+        };
 
         // 合并极短时间窗口内的连击并给目标应用 ~12ms 完成字形光栅化落盘
         let mut last_ev = first_ev;
@@ -239,6 +301,9 @@ fn locator_thread_loop(
             }
             match key_rx.recv_timeout(rem) {
                 Ok(next_ev) => {
+                    if next_ev.payload == KeyPayload::Shutdown || shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
                     if next_ev.fg_hwnd != first_ev.fg_hwnd {
                         last_ev = next_ev;
                         break;
@@ -272,8 +337,14 @@ fn locator_thread_loop(
         let mut done_noop = false;
         let extra_waits_ms = [0u64, 16, 22, 28];
         for (attempt, &wait_ms) in extra_waits_ms.iter().enumerate() {
+            if shutdown.load(Ordering::Acquire) {
+                return;
+            }
             if wait_ms > 0 {
                 thread::sleep(Duration::from_millis(wait_ms));
+            }
+            if shutdown.load(Ordering::Acquire) {
+                return;
             }
             let is_final_attempt = attempt + 1 == extra_waits_ms.len();
             match try_build_overlay_command(
@@ -283,6 +354,8 @@ fn locator_thread_loop(
                 &fallback_chars,
                 &cfg,
                 &mut session,
+                pre_key_strip.as_ref(),
+                attempt,
                 is_final_attempt,
             ) {
                 ProbeOutcome::Emit(cmd) => {
@@ -327,7 +400,7 @@ fn refresh_session_baseline(
     fg_hwnd: HWND,
     fg_tid: u32,
     session: &mut Option<FocusSession>,
-) {
+) -> Option<IUIAutomationElement> {
     let focused_elem = uia
         .as_ref()
         .and_then(|u| unsafe { u.GetFocusedElement() }.ok());
@@ -353,21 +426,29 @@ fn refresh_session_baseline(
         (Vec::new(), false)
     };
 
+    let prev_gui_caret = has_gui
+        .then_some(&gui_info)
+        .and_then(try_win32_gui_caret);
     let prev_caret = locate_caret_rect(
         uia,
         focused_elem.as_ref(),
         fg_hwnd,
         has_gui.then_some(&gui_info),
-    );
+    )
+    .or(prev_gui_caret);
 
     *session = Some(FocusSession {
         hwnd: fg_hwnd.0 as isize,
         prev_tail,
         has_uia_text,
         prev_caret,
+        prev_gui_caret,
         composition_anchor_caret: None,
+        preedit_visual_right: None,
+        last_preedit_strip: None,
         updated_at: Instant::now(),
     });
+    focused_elem
 }
 
 #[inline]
@@ -437,12 +518,15 @@ pub(crate) fn is_caret_strictly_before(curr: CaretRect, barrier: CaretRect) -> b
 }
 
 /// 判断待测字形屏幕矩形是否位于历史屏障之前（上方行，或同行左侧已输入过的旧字）。
+/// 注意：同行判据不再给 `barrier.x` 额外加 `+2px` 容差，避免紧贴起点宽度仅 2~3px 的窄字母 (`i`/`l`/`j`) 被误拦。
 pub(crate) fn is_rect_before_barrier(rect: ScreenRect, barrier: CaretRect) -> bool {
     if rect.bottom <= (barrier.y + barrier.line_height * 0.35).round() as i32 {
         return true;
     }
     let same_line = (rect.top as f32 - barrier.y).abs() <= barrier.line_height * 0.75;
-    same_line && rect.right <= barrier.x.floor() as i32 + 2
+    let barrier_x = barrier.x.floor() as i32;
+    let center_x = (rect.left + rect.right) / 2;
+    same_line && (rect.right <= barrier_x || center_x < barrier_x)
 }
 
 /// 对账策略 A 发射后的光标位置，防止 Chromium MSAA `curr_caret` 滞后 1 帧导致下个词锚点倒退进已写汉字。
@@ -495,6 +579,205 @@ pub(crate) fn should_allow_strategy_c(
     }
 }
 
+/// 判断是否应当尝试「冻结光标行内预编辑像素 Diff」（策略 B-Preedit）：
+/// - 在存在 UIA CaretRange 的编辑器（如 Antigravity / DeepSeek）中，第 0 轮 (`attempt == 0`) 优先等待策略 A，绝不抢占；
+/// - 在无 UIA CaretRange（如微信 Qt 6）或第 1 轮起光标仍未右移的拼音输入场景下，启用前后帧像素 Diff 捕捉拼音字母。
+#[inline]
+pub(crate) fn should_try_preedit_pixel_diff(
+    ime_show_pinyin: bool,
+    is_password: bool,
+    is_cjk_pinyin_typing: bool,
+    caret_advanced: bool,
+    has_pre_key_strip: bool,
+    has_uia_caret_range: bool,
+    attempt: usize,
+) -> bool {
+    ime_show_pinyin
+        && !is_password
+        && is_cjk_pinyin_typing
+        && !caret_advanced
+        && has_pre_key_strip
+        && (!has_uia_caret_range || attempt >= 1)
+}
+
+#[inline]
+fn is_cjk_keyboard_layout(fg_tid: u32) -> bool {
+    // SAFETY: 读取前景线程当前活动键盘布局句柄 `HKL`，无阻塞无副作用。
+    let hkl = unsafe { GetKeyboardLayout(fg_tid) };
+    let primary_lang = (hkl.0 as usize) & 0x03FF;
+    matches!(primary_lang, 0x04 | 0x11 | 0x12)
+}
+
+fn compute_preedit_strip_rects(anchor_c: CaretRect) -> (ScreenRect, ScreenRect) {
+    let inner_left_abs = (anchor_c.x.floor() as i32) - 1;
+    let inner_top_abs = (anchor_c.y - 2.0).floor() as i32;
+    let inner_right_abs = inner_left_abs + 300;
+    let inner_bottom_abs = (anchor_c.y + anchor_c.line_height + 2.0).ceil() as i32;
+    let pad = 3i32;
+    let grab_rect = ScreenRect {
+        left: inner_left_abs - pad,
+        top: inner_top_abs - pad,
+        right: inner_right_abs + pad,
+        bottom: inner_bottom_abs + pad,
+    };
+    let inner_rel = ScreenRect {
+        left: pad,
+        top: pad,
+        right: pad + (inner_right_abs - inner_left_abs),
+        bottom: pad + (inner_bottom_abs - inner_top_abs),
+    };
+    (grab_rect, inner_rel)
+}
+
+enum PreeditBaseline {
+    /// 已知精确光标基线时的 1D 行内预编辑条带（宽 300px，高 line_height + 4px）。
+    LineStrip {
+        anchor: CaretRect,
+        grab_rect: ScreenRect,
+        inner_rel: ScreenRect,
+        before_img: RawBgraImage,
+    },
+    /// 空输入框冷启动尚无光标坐标时的 2D 入口区（宽 <= 320*dpi，高 <= 96*dpi）。
+    EmptyBoxEntry {
+        grab_rect: ScreenRect,
+        inner_rel: ScreenRect,
+        est_line_height: f32,
+        before_img: RawBgraImage,
+    },
+}
+
+fn try_empty_edit_entry_rect(elem: &IUIAutomationElement) -> Option<(ScreenRect, ScreenRect, f32)> {
+    // SAFETY: 在 MTA 线程只读查询控件类型，仅对可编辑/自定义输入框容器启用空框 2D 入口扫描，绝不扫顶层标题栏。
+    let ctrl_type = unsafe { elem.CurrentControlType() }.ok()?;
+    let allowed = ctrl_type == UIA_EditControlTypeId
+        || ctrl_type == UIA_DocumentControlTypeId
+        || ctrl_type == UIA_ComboBoxControlTypeId
+        || ctrl_type == UIA_CustomControlTypeId
+        || ctrl_type == UIA_PaneControlTypeId
+        || ctrl_type == UIA_GroupControlTypeId;
+    if !allowed {
+        return None;
+    }
+
+    // SAFETY: 只读查询焦点编辑框的物理屏幕边界矩形。
+    let rect = unsafe { elem.CurrentBoundingRectangle() }.ok()?;
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    if !(40..=2600).contains(&w) || !(16..=460).contains(&h) {
+        return None;
+    }
+
+    let dpi = query_dpi_scale_at_point(rect.left + 8, rect.top + 8);
+    let est_line_height = (20.0 * dpi).clamp(16.0, 44.0);
+    let inset = if w > 24 && h > 16 { 4 } else { 2 };
+    let inner_left_abs = rect.left + inset;
+    let inner_top_abs = rect.top + inset;
+    let max_entry_w = (320.0 * dpi).round() as i32;
+    let max_entry_h = (96.0 * dpi).round() as i32;
+    let inner_right_abs = (inner_left_abs + max_entry_w).min(rect.right - inset);
+    let inner_bottom_abs = (inner_top_abs + max_entry_h).min(rect.bottom - inset);
+    if inner_right_abs <= inner_left_abs + 8 || inner_bottom_abs <= inner_top_abs + 8 {
+        return None;
+    }
+
+    let pad = 3i32;
+    let grab_rect = ScreenRect {
+        left: inner_left_abs - pad,
+        top: inner_top_abs - pad,
+        right: inner_right_abs + pad,
+        bottom: inner_bottom_abs + pad,
+    };
+    let inner_rel = ScreenRect {
+        left: pad,
+        top: pad,
+        right: pad + (inner_right_abs - inner_left_abs),
+        bottom: pad + (inner_bottom_abs - inner_top_abs),
+    };
+    Some((grab_rect, inner_rel, est_line_height))
+}
+
+fn capture_preedit_baseline_for_session(
+    uia: Option<&IUIAutomation>,
+    fg_hwnd: HWND,
+    fg_tid: u32,
+    seeded_elem: Option<&IUIAutomationElement>,
+    just_seeded: bool,
+    session: &mut Option<FocusSession>,
+) -> Option<PreeditBaseline> {
+    let fg_raw = fg_hwnd.0 as isize;
+    let s = session.as_mut().filter(|s| s.hwnd == fg_raw)?;
+
+    // 1. 若已经在拼写当前词（第 2~N 个拼音字母），直接复用 1D 行带与上一帧缓存，零竞态
+    if let Some(anchor_c) = s.composition_anchor_caret {
+        let (grab_rect, inner_rel) = compute_preedit_strip_rects(anchor_c);
+        let before_img = if let Some((cached_rect, ref cached_img)) = s.last_preedit_strip {
+            if cached_rect == grab_rect {
+                cached_img.clone()
+            } else {
+                capture_screen_bgra(grab_rect)?
+            }
+        } else {
+            capture_screen_bgra(grab_rect)?
+        };
+        return Some(PreeditBaseline::LineStrip {
+            anchor: anchor_c,
+            grab_rect,
+            inner_rel,
+            before_img,
+        });
+    }
+
+    // 2. 新词首字：确认实时焦点控件与实时光标（防止同窗口切换微信聊天后沿用旧聊天的过期光标）
+    let live_elem_holder;
+    let elem_ref = if let Some(e) = seeded_elem {
+        Some(e)
+    } else {
+        live_elem_holder = uia
+            .as_ref()
+            .and_then(|u| unsafe { u.GetFocusedElement() }.ok());
+        live_elem_holder.as_ref()
+    };
+
+    let mut gui_info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: 读取前景线程 GUI 光标信息。
+    let has_gui = unsafe { GetGUIThreadInfo(fg_tid, &mut gui_info) }.is_ok();
+    if check_is_password_field(elem_ref, fg_hwnd, has_gui.then_some(&gui_info)) {
+        return None;
+    }
+
+    let live_caret = if just_seeded {
+        s.prev_caret
+    } else {
+        locate_caret_rect(uia, elem_ref, fg_hwnd, has_gui.then_some(&gui_info))
+            .or_else(|| has_gui.then_some(&gui_info).and_then(try_win32_gui_caret))
+    };
+
+    if let Some(anchor_c) = live_caret {
+        let (grab_rect, inner_rel) = compute_preedit_strip_rects(anchor_c);
+        let before_img = capture_screen_bgra(grab_rect)?;
+        return Some(PreeditBaseline::LineStrip {
+            anchor: anchor_c,
+            grab_rect,
+            inner_rel,
+            before_img,
+        });
+    }
+
+    // 3. 微信 Qt 6 空对话框尚无光标坐标：捕获焦点编辑框左上 2D 入口区，首字识别后自动反推光标锚点
+    let elem = elem_ref?;
+    let (grab_rect, inner_rel, est_line_height) = try_empty_edit_entry_rect(elem)?;
+    let before_img = capture_screen_bgra(grab_rect)?;
+    Some(PreeditBaseline::EmptyBoxEntry {
+        grab_rect,
+        inner_rel,
+        est_line_height,
+        before_img,
+    })
+}
+
 fn try_build_overlay_command(
     uia: Option<&IUIAutomation>,
     fg_hwnd: HWND,
@@ -502,6 +785,8 @@ fn try_build_overlay_command(
     fallback_chars: &[char],
     cfg: &Config,
     session: &mut Option<FocusSession>,
+    pre_key_strip: Option<&PreeditBaseline>,
+    attempt: usize,
     is_final_attempt: bool,
 ) -> ProbeOutcome {
     let focused_elem = uia
@@ -522,19 +807,45 @@ fn try_build_overlay_command(
         return ProbeOutcome::DoneNoOp;
     }
 
-    let curr_caret = locate_caret_rect(
+    let curr_gui_caret = has_gui
+        .then_some(&gui_info)
+        .and_then(try_win32_gui_caret);
+    let primary_caret = locate_caret_rect(
         uia,
         focused_elem.as_ref(),
         fg_hwnd,
         has_gui.then_some(&gui_info),
-    );
+    )
+    .or(curr_gui_caret);
     let session_same_hwnd = session.as_ref().filter(|s| s.hwnd == fg_hwnd.0 as isize);
     let prev_caret_opt = session_same_hwnd.and_then(|s| s.prev_caret);
+    let prev_gui_caret_opt = session_same_hwnd.and_then(|s| s.prev_gui_caret);
     let existing_anchor = session_same_hwnd.and_then(|s| s.composition_anchor_caret);
+    let existing_preedit_right = session_same_hwnd.and_then(|s| s.preedit_visual_right);
+
+    let primary_advanced = match (prev_caret_opt, primary_caret) {
+        (Some(p), Some(c)) => (c.x - p.x) >= 1.8 && (c.y - p.y).abs() <= c.line_height * 0.7,
+        _ => false,
+    };
+    let gui_advanced = match (prev_gui_caret_opt, curr_gui_caret) {
+        (Some(p), Some(c)) => (c.x - p.x) >= 1.8 && (c.y - p.y).abs() <= c.line_height * 0.7,
+        _ => false,
+    };
+    let used_gui_fallback = !primary_advanced && gui_advanced;
+    let curr_caret = if used_gui_fallback {
+        curr_gui_caret
+    } else {
+        primary_caret
+    };
+    let effective_prev_caret = if used_gui_fallback {
+        prev_gui_caret_opt.or(prev_caret_opt)
+    } else {
+        prev_caret_opt
+    };
 
     // 换行静默守卫：无论是按回车换行、自动折行还是输入框增高上推，
     // 立即撤除旧行粒子并更新文本/光标基线，绝不在换行瞬间触发抖动。
-    if let (Some(prev_c), Some(curr_c)) = (prev_caret_opt, curr_caret) {
+    if let (Some(prev_c), Some(curr_c)) = (effective_prev_caret, curr_caret) {
         if is_line_changed(prev_c, curr_c) {
             let (new_tail, new_has_uia) = if !is_password {
                 focused_elem
@@ -557,14 +868,17 @@ fn try_build_overlay_command(
                 prev_tail: new_tail,
                 has_uia_text: new_has_uia,
                 prev_caret: Some(curr_c),
+                prev_gui_caret: curr_gui_caret,
                 composition_anchor_caret: None,
+                preedit_visual_right: None,
+                last_preedit_strip: None,
                 updated_at: Instant::now(),
             });
             return ProbeOutcome::CancelAndDone;
         }
     }
 
-    let caret_advanced = match (prev_caret_opt, curr_caret) {
+    let caret_advanced = match (effective_prev_caret, curr_caret) {
         (Some(p), Some(c)) => {
             (c.x - p.x) >= 1.8 && (c.y - p.y).abs() <= c.line_height * 0.7
         }
@@ -573,15 +887,17 @@ fn try_build_overlay_command(
 
     // 计算本次输入的真实新字符预算：
     // 普通英文单键最多只新增 1 个字符，绝不允许把前面已输入的字母混入本批次；
-    // 只有空格/回车/中文选词数字上屏或 VK_PACKET 等才允许最多提取 3 字错峰。
+    // 只有空格/回车/中文选词数字上屏或 VK_PACKET 等才允许最多提取 3 字/整词。
     let ime_mode = if is_password {
         ImeMode::None
     } else {
         detect_ime_mode(fg_hwnd, ev.fg_tid, has_gui.then_some(&gui_info))
     };
+    let is_cjk_possible = matches!(ime_mode, ImeMode::CjkNative | ImeMode::CjkUnknown);
     let single_key_budget = fallback_chars.len().clamp(1, MAX_CONCURRENT_GLYPHS);
-    let is_digit_commit =
-        ime_mode == ImeMode::CjkNative && fallback_chars.iter().any(|c| c.is_ascii_digit());
+    let is_digit_commit = (ime_mode == ImeMode::CjkNative
+        || (ime_mode == ImeMode::CjkUnknown && existing_anchor.is_some()))
+        && fallback_chars.iter().any(|c| c.is_ascii_digit());
     let is_multi_commit =
         ev.payload == KeyPayload::SpaceOrCommit || ev.is_vk_packet || is_digit_commit;
     let max_new_chars = if is_multi_commit {
@@ -592,18 +908,35 @@ fn try_build_overlay_command(
 
     // 2. 策略 A：非密码框且支持 UIA 文本范围 Diff（覆盖 Win11 记事本、VS Code、Edge/Chrome、Word 等）
     let mut uia_text_unchanged_pending = false;
+    let mut has_uia_caret_range = false;
+    let mut uia_detected_cjk_commit = false;
     if !is_password {
         if let Some(elem) = focused_elem.as_ref() {
             if let Some((caret_range_opt, curr_tail)) =
                 read_uia_caret_and_tail(uia, elem, TAIL_WINDOW_CHARS)
             {
+                has_uia_caret_range = caret_range_opt.is_some();
+                let prev_had_uia_text = session_same_hwnd.map(|s| s.has_uia_text).unwrap_or(false);
                 let prev_tail = session_same_hwnd
                     .filter(|s| s.has_uia_text)
                     .map(|s| s.prev_tail.as_slice())
                     .unwrap_or(&[]);
+                let prev_known_empty = prev_had_uia_text && prev_tail.is_empty();
+                let allow_disjoint_commit = is_multi_commit
+                    && curr_tail.len() <= MAX_IME_COMMIT_GLYPHS
+                    && curr_tail
+                        .last()
+                        .map(|c| !c.is_ascii() && !c.is_whitespace())
+                        .unwrap_or(false)
+                    && (prev_caret_opt.is_none() || caret_advanced || existing_anchor.is_some());
 
-                let inserted_indices =
-                    diff_tail_chars(prev_tail, &curr_tail, MAX_BULK_INSERT_CHARS + 1);
+                let inserted_indices = diff_tail_chars_with_baseline(
+                    prev_tail,
+                    &curr_tail,
+                    prev_known_empty,
+                    allow_disjoint_commit,
+                    MAX_BULK_INSERT_CHARS + 1,
+                );
 
                 if !inserted_indices.is_empty() {
                     let has_newline_insert = inserted_indices
@@ -629,7 +962,10 @@ fn try_build_overlay_command(
                             prev_tail: curr_tail,
                             has_uia_text: true,
                             prev_caret: curr_caret,
+                            prev_gui_caret: curr_gui_caret,
                             composition_anchor_caret: None,
+                            preedit_visual_right: None,
+                            last_preedit_strip: None,
                             updated_at: Instant::now(),
                         });
                         return ProbeOutcome::CancelAndDone;
@@ -654,7 +990,10 @@ fn try_build_overlay_command(
                             prev_tail: curr_tail,
                             has_uia_text: true,
                             prev_caret: curr_caret,
+                            prev_gui_caret: curr_gui_caret,
                             composition_anchor_caret: None,
+                            preedit_visual_right: None,
+                            last_preedit_strip: None,
                             updated_at: Instant::now(),
                         });
                         return if has_newline_insert {
@@ -686,27 +1025,42 @@ fn try_build_overlay_command(
                             prev_tail: curr_tail,
                             has_uia_text: true,
                             prev_caret: curr_caret,
+                            prev_gui_caret: curr_gui_caret,
                             composition_anchor_caret: next_anchor,
+                            preedit_visual_right: None,
+                            last_preedit_strip: None,
                             updated_at: Instant::now(),
                         });
                         return ProbeOutcome::DoneNoOp;
                     }
 
+                    let has_non_ascii = non_ws.iter().any(|(_, ch)| !ch.is_ascii());
+                    let is_ime_commit = has_non_ascii
+                        && (is_multi_commit
+                            || existing_anchor.is_some()
+                            || curr_tail.len() <= prev_tail.len()
+                            || non_ws.len() > 1);
+                    if is_ime_commit {
+                        uia_detected_cjk_commit = true;
+                    }
+
                     if let Some(ref caret_range) = caret_range_opt {
-                        let has_non_ascii = non_ws.iter().any(|(_, ch)| !ch.is_ascii());
-                        let is_ime_commit = has_non_ascii
-                            && (is_multi_commit
-                                || existing_anchor.is_some()
-                                || curr_tail.len() <= prev_tail.len()
-                                || non_ws.len() > 1);
                         let raw_barrier = if is_ime_commit {
                             existing_anchor.or(prev_caret_opt)
                         } else {
                             prev_caret_opt
                         };
-                        let active_barrier = match (curr_caret, raw_barrier) {
-                            (Some(c), Some(b)) if is_caret_strictly_before(c, b) => None,
-                            _ => raw_barrier,
+                        let is_whole_empty_commit = is_ime_commit
+                            && (prev_known_empty || allow_disjoint_commit)
+                            && non_ws.first().map(|&(idx, _)| idx == 0).unwrap_or(false)
+                            && curr_tail.len() <= MAX_IME_COMMIT_GLYPHS;
+                        let active_barrier = if is_whole_empty_commit {
+                            None
+                        } else {
+                            match (curr_caret, raw_barrier) {
+                                (Some(c), Some(b)) if is_caret_strictly_before(c, b) => None,
+                                _ => raw_barrier,
+                            }
                         };
                         let (batch, had_blocked_stale_rects, spanned_multiple_lines) =
                             build_uia_diff_batch(
@@ -715,6 +1069,7 @@ fn try_build_overlay_command(
                                 &non_ws,
                                 active_barrier,
                                 curr_caret,
+                                is_ime_commit,
                                 cfg,
                             );
                         if spanned_multiple_lines {
@@ -723,12 +1078,26 @@ fn try_build_overlay_command(
                                 prev_tail: curr_tail,
                                 has_uia_text: true,
                                 prev_caret: curr_caret,
+                                prev_gui_caret: curr_gui_caret,
                                 composition_anchor_caret: None,
+                                preedit_visual_right: None,
+                                last_preedit_strip: None,
                                 updated_at: Instant::now(),
                             });
                             return ProbeOutcome::CancelAndDone;
                         }
-                        if !batch.is_empty() {
+                        let can_fallback_strategy_b_strip = is_ime_commit
+                            && !had_blocked_stale_rects
+                            && batch.len() < non_ws.len()
+                            && non_ws.len() > 1
+                            && matches!(
+                                (curr_caret, existing_anchor.or(effective_prev_caret)),
+                                (Some(c), Some(a))
+                                    if (c.y - a.y).abs() <= c.line_height * 0.7
+                                        && (c.x - a.x)
+                                            >= c.line_height * (non_ws.len() as f32 * 0.55)
+                            );
+                        if !batch.is_empty() && !can_fallback_strategy_b_strip {
                             let effective_caret = reconcile_post_emit_caret(
                                 curr_caret,
                                 batch.last().map(|e| e.screen_rect),
@@ -738,7 +1107,10 @@ fn try_build_overlay_command(
                                 prev_tail: curr_tail,
                                 has_uia_text: true,
                                 prev_caret: effective_caret,
+                                prev_gui_caret: curr_gui_caret,
                                 composition_anchor_caret: if is_ime_commit { None } else { next_anchor },
+                                preedit_visual_right: None,
+                                last_preedit_strip: None,
                                 updated_at: Instant::now(),
                             });
                             return ProbeOutcome::Emit(OverlayCommand::SpawnBatch {
@@ -757,17 +1129,203 @@ fn try_build_overlay_command(
                         prev_tail: curr_tail,
                         has_uia_text: true,
                         prev_caret: prev_caret_opt,
+                        prev_gui_caret: curr_gui_caret,
                         composition_anchor_caret: if is_inline_pinyin_key {
                             existing_anchor.or(prev_caret_opt)
                         } else {
                             existing_anchor
                         },
+                        preedit_visual_right: None,
+                        last_preedit_strip: None,
                         updated_at: Instant::now(),
                     });
+                } else if curr_tail.len() < prev_tail.len()
+                    && ev.payload == KeyPayload::SpaceOrCommit
+                {
+                    // 例如按回车发送消息后输入框被清空：同步空基线并解除 30s 冷却锁，确保下条消息立即生效
+                    *session = Some(FocusSession {
+                        hwnd: fg_hwnd.0 as isize,
+                        prev_tail: curr_tail,
+                        has_uia_text: true,
+                        prev_caret: curr_caret,
+                        prev_gui_caret: curr_gui_caret,
+                        composition_anchor_caret: None,
+                        preedit_visual_right: None,
+                        last_preedit_strip: None,
+                        updated_at: Instant::now(),
+                    });
+                    return ProbeOutcome::CancelAndDone;
                 } else {
                     uia_text_unchanged_pending = true;
                 }
             }
+        }
+    }
+
+    let is_cjk_pinyin_typing = is_cjk_possible
+        && !ev.is_vk_packet
+        && ev.payload != KeyPayload::SpaceOrCommit
+        && !fallback_chars.is_empty()
+        && fallback_chars.iter().all(|c| is_pinyin_char(*c));
+    let is_anchor_commit = existing_anchor.is_some()
+        && is_cjk_possible
+        && (is_multi_commit
+            || uia_detected_cjk_commit
+            || (!ev.is_vk_packet && fallback_chars.iter().any(|c| !is_pinyin_char(*c))));
+
+    // 2.5 策略 B-Preedit（冻结光标/隐藏光标/空框冷启动行内预编辑像素 Diff）：
+    // 专治微信 4.x (Qt 6) 空对话框首字无光标，以及组词阶段微软拼音光标停在原地或隐藏的问题。
+    if should_try_preedit_pixel_diff(
+        cfg.ime_show_pinyin,
+        is_password,
+        is_cjk_pinyin_typing,
+        caret_advanced,
+        pre_key_strip.is_some(),
+        has_uia_caret_range,
+        attempt,
+    ) {
+        match pre_key_strip {
+            Some(PreeditBaseline::LineStrip {
+                anchor: anchor_c,
+                grab_rect,
+                inner_rel,
+                before_img,
+            }) => {
+                let caret_near_anchor = curr_caret
+                    .map(|cc| {
+                        (cc.y - anchor_c.y).abs() <= anchor_c.line_height * 0.7
+                            && (cc.x - anchor_c.x).abs() <= 4.0
+                    })
+                    .unwrap_or(true);
+                if caret_near_anchor {
+                    if let Some(after_img) = capture_screen_bgra(*grab_rect) {
+                        let search_left_rel = existing_preedit_right
+                            .map(|r| (r - grab_rect.left - 1).max(inner_rel.left))
+                            .unwrap_or(inner_rel.left);
+                        if let Some(cell) = diff_preedit_strip_from_buffers(
+                            before_img,
+                            &after_img,
+                            *grab_rect,
+                            *inner_rel,
+                            search_left_rel,
+                            anchor_c.line_height,
+                            cfg.enable_bg_mask,
+                        ) {
+                            if cell.screen_rect.right > anchor_c.x.floor() as i32 {
+                                let dpi = query_dpi_scale_at_point(
+                                    cell.screen_rect.left,
+                                    cell.screen_rect.top,
+                                );
+                                let same_hwnd_now =
+                                    session.as_ref().filter(|s| s.hwnd == fg_hwnd.0 as isize);
+                                let preserved_tail = same_hwnd_now
+                                    .map(|s| s.prev_tail.clone())
+                                    .unwrap_or_default();
+                                let preserved_has_uia =
+                                    same_hwnd_now.map(|s| s.has_uia_text).unwrap_or(false);
+                                let new_anchor = existing_anchor.or(Some(*anchor_c));
+                                let cell_rect = cell.screen_rect;
+                                *session = Some(FocusSession {
+                                    hwnd: fg_hwnd.0 as isize,
+                                    prev_tail: preserved_tail,
+                                    has_uia_text: preserved_has_uia,
+                                    prev_caret: curr_caret.or(Some(*anchor_c)),
+                                    prev_gui_caret: curr_gui_caret,
+                                    composition_anchor_caret: new_anchor,
+                                    preedit_visual_right: Some(cell_rect.right),
+                                    last_preedit_strip: Some((*grab_rect, after_img)),
+                                    updated_at: Instant::now(),
+                                });
+                                return ProbeOutcome::Emit(OverlayCommand::SpawnBatch {
+                                    events: vec![SpawnGlyphEvent {
+                                        screen_rect: cell_rect,
+                                        dpi_scale: dpi,
+                                        bg_color: cell.bg_color,
+                                        use_bg_mask: cell.use_bg_mask,
+                                        captured_glyph: cell.glyph,
+                                        fallback_char: fallback_chars.last().copied(),
+                                        fallback_fg_color: rgb_u8_to_f32(cell.fg_color),
+                                        delay_ms: 0,
+                                    }],
+                                    is_ime_commit: false,
+                                });
+                            }
+                        }
+                    }
+                    if !is_final_attempt {
+                        return ProbeOutcome::Retry;
+                    }
+                }
+            }
+            Some(PreeditBaseline::EmptyBoxEntry {
+                grab_rect,
+                inner_rel,
+                est_line_height,
+                before_img,
+            }) => {
+                if let Some(after_img) = capture_screen_bgra(*grab_rect) {
+                    let same_hwnd_now =
+                        session.as_ref().filter(|s| s.hwnd == fg_hwnd.0 as isize);
+                    let session_prev_tail_empty = same_hwnd_now
+                        .map(|s| s.prev_tail.is_empty())
+                        .unwrap_or(true);
+                    let allow_race_fallback =
+                        attempt >= 1 && session_prev_tail_empty && existing_anchor.is_none();
+                    if let Some(m) = diff_preedit_2d_entry_from_buffers(
+                        before_img,
+                        &after_img,
+                        *grab_rect,
+                        *inner_rel,
+                        *est_line_height,
+                        allow_race_fallback,
+                        cfg.enable_bg_mask,
+                    ) {
+                        let discovered_anchor = CaretRect {
+                            x: m.anchor_x,
+                            y: m.line_top,
+                            line_height: m.est_line_height,
+                        };
+                        let (strip_grab, _) = compute_preedit_strip_rects(discovered_anchor);
+                        let cached_strip =
+                            capture_screen_bgra(strip_grab).map(|img| (strip_grab, img));
+                        let cell_rect = m.cell.screen_rect;
+                        let dpi = query_dpi_scale_at_point(cell_rect.left, cell_rect.top);
+                        let preserved_tail = same_hwnd_now
+                            .map(|s| s.prev_tail.clone())
+                            .unwrap_or_default();
+                        let preserved_has_uia =
+                            same_hwnd_now.map(|s| s.has_uia_text).unwrap_or(false);
+                        *session = Some(FocusSession {
+                            hwnd: fg_hwnd.0 as isize,
+                            prev_tail: preserved_tail,
+                            has_uia_text: preserved_has_uia,
+                            prev_caret: curr_caret.or(Some(discovered_anchor)),
+                            prev_gui_caret: curr_gui_caret,
+                            composition_anchor_caret: Some(discovered_anchor),
+                            preedit_visual_right: Some(cell_rect.right),
+                            last_preedit_strip: cached_strip,
+                            updated_at: Instant::now(),
+                        });
+                        return ProbeOutcome::Emit(OverlayCommand::SpawnBatch {
+                            events: vec![SpawnGlyphEvent {
+                                screen_rect: cell_rect,
+                                dpi_scale: dpi,
+                                bg_color: m.cell.bg_color,
+                                use_bg_mask: m.cell.use_bg_mask,
+                                captured_glyph: m.cell.glyph,
+                                fallback_char: fallback_chars.last().copied(),
+                                fallback_fg_color: rgb_u8_to_f32(m.cell.fg_color),
+                                delay_ms: 0,
+                            }],
+                            is_ime_commit: false,
+                        });
+                    }
+                }
+                if !is_final_attempt {
+                    return ProbeOutcome::Retry;
+                }
+            }
+            None => {}
         }
     }
 
@@ -781,20 +1339,10 @@ fn try_build_overlay_command(
         };
     }
 
-    let is_cjk_pinyin_typing = ime_mode == ImeMode::CjkNative
-        && !ev.is_vk_packet
-        && ev.payload != KeyPayload::SpaceOrCommit
-        && !fallback_chars.is_empty()
-        && fallback_chars.iter().all(|c| is_pinyin_char(*c));
-    let is_anchor_commit = existing_anchor.is_some()
-        && ime_mode == ImeMode::CjkNative
-        && (is_multi_commit
-            || (!ev.is_vk_packet && fallback_chars.iter().any(|c| !is_pinyin_char(*c))));
-
     // 3. 策略 B 前光标位移不变量守卫（非 UIA 或密码框场景）：
     // 若同一行内光标未右移（例如 TSF 延迟或处于悬浮候选框组词中），检查是否为行内拼音缩窄/等宽上屏；否则绝不回溯抓取左侧旧字符。
     let mut inline_commit_anchor: Option<CaretRect> = None;
-    if let (Some(prev_c), Some(curr_c)) = (prev_caret_opt, curr_caret) {
+    if let (Some(prev_c), Some(curr_c)) = (effective_prev_caret, curr_caret) {
         let same_line = (curr_c.y - prev_c.y).abs() <= curr_c.line_height * 0.7;
         if same_line && curr_c.x <= prev_c.x + 1.5 {
             if is_anchor_commit || is_multi_commit {
@@ -811,7 +1359,8 @@ fn try_build_overlay_command(
                     return ProbeOutcome::Retry;
                 }
                 if curr_c.x < prev_c.x - 1.5 {
-                    update_session_caret(session, fg_hwnd, Some(curr_c), None);
+                    update_session_caret(session, fg_hwnd, Some(curr_c), curr_gui_caret, None);
+                    return ProbeOutcome::CancelAndDone;
                 }
                 return ProbeOutcome::DoneNoOp;
             }
@@ -819,8 +1368,39 @@ fn try_build_overlay_command(
     }
 
     // 4. 策略 B：密码框（不读取明文！）或 Chromium MSAA / 无完整 UIA TextRange 应用
-    //    依据光标水平位移区间 [anchor_x .. curr_x - 1] 直接从桌面截取已渲染字符/密文圆点并垂直投影切分
+    //    依据光标水平位移区间 [anchor_x .. curr_x] 直接从桌面截取已渲染字符/密文圆点并垂直投影切分
     if let Some(curr_c) = curr_caret {
+        if ime_mode == ImeMode::CjkUnknown
+            && ev.payload == KeyPayload::SpaceOrCommit
+            && !uia_detected_cjk_commit
+        {
+            if let Some(prev_c) = effective_prev_caret {
+                let same_prev_line = (curr_c.y - prev_c.y).abs() <= curr_c.line_height * 0.7;
+                if same_prev_line && curr_c.x > prev_c.x + 1.5 {
+                    let gap_left = prev_c.x.floor() as i32;
+                    let gap_right = curr_c.x.floor() as i32;
+                    let gap_has_ink = gap_right > gap_left + 1
+                        && !capture_and_segment_strip(
+                            ScreenRect {
+                                left: gap_left,
+                                top: (curr_c.y - 2.0).floor() as i32,
+                                right: gap_right,
+                                bottom: (curr_c.y + curr_c.line_height + 2.0).ceil() as i32,
+                            },
+                            curr_c.line_height,
+                            1,
+                            true,
+                            false,
+                        )
+                        .is_empty();
+                    if !gap_has_ink {
+                        update_session_caret(session, fg_hwnd, Some(curr_c), curr_gui_caret, None);
+                        return ProbeOutcome::DoneNoOp;
+                    }
+                }
+            }
+        }
+
         // 若存在行内组词锚点且本次发生拼音转中文上屏（含变宽上屏如 zg -> 中国），优先从组词起点全量提取汉字
         let wide_anchor = if is_anchor_commit {
             existing_anchor.filter(|anchor| {
@@ -830,12 +1410,12 @@ fn try_build_overlay_command(
         } else {
             None
         };
-        if let Some(anchor_c) = inline_commit_anchor.or(wide_anchor).or(prev_caret_opt) {
+        if let Some(anchor_c) = inline_commit_anchor.or(wide_anchor).or(effective_prev_caret) {
             let dx = curr_c.x - anchor_c.x;
             let same_line = (curr_c.y - anchor_c.y).abs() <= curr_c.line_height * 0.7;
             if same_line && dx > 360.0 {
                 // 一次性位移过宽（例如大段粘贴），仅同步新光标位置并撤除活跃动画
-                update_session_caret(session, fg_hwnd, Some(curr_c), None);
+                update_session_caret(session, fg_hwnd, Some(curr_c), curr_gui_caret, None);
                 return ProbeOutcome::CancelAndDone;
             }
             if same_line && dx >= 1.8 && dx <= 360.0 {
@@ -843,7 +1423,7 @@ fn try_build_overlay_command(
                     && matches!(ime_mode, ImeMode::None | ImeMode::CjkEnglish)
                     && !ev.is_vk_packet
                 {
-                    update_session_caret(session, fg_hwnd, Some(curr_c), None);
+                    update_session_caret(session, fg_hwnd, Some(curr_c), curr_gui_caret, None);
                     return ProbeOutcome::DoneNoOp;
                 }
 
@@ -852,6 +1432,7 @@ fn try_build_overlay_command(
                         session,
                         fg_hwnd,
                         Some(curr_c),
+                        curr_gui_caret,
                         existing_anchor.or(Some(anchor_c)),
                     );
                     return ProbeOutcome::DoneNoOp;
@@ -859,11 +1440,15 @@ fn try_build_overlay_command(
 
                 let strip_right = curr_c.x.floor() as i32;
                 let mut strip_left = (anchor_c.x.floor() as i32).min(strip_right - 1);
-                let is_commit_mode = !is_cjk_pinyin_typing
-                    && (is_anchor_commit
-                        || (is_multi_commit
-                            && ime_mode != ImeMode::None
-                            && ime_mode != ImeMode::CjkEnglish));
+                let is_wide_cjk_jump_commit =
+                    is_cjk_possible && !is_cjk_pinyin_typing && dx > curr_c.line_height * 1.45;
+                let is_commit_mode = uia_detected_cjk_commit
+                    || is_wide_cjk_jump_commit
+                    || (!is_cjk_pinyin_typing
+                        && (is_anchor_commit
+                            || (is_multi_commit
+                                && ime_mode != ImeMode::None
+                                && ime_mode != ImeMode::CjkEnglish)));
                 let effective_budget = if is_commit_mode {
                     MAX_IME_COMMIT_GLYPHS
                 } else if is_multi_commit {
@@ -904,11 +1489,11 @@ fn try_build_overlay_command(
 
                 // 无论条带内是否有墨迹（如敲空格），始终推进 `prev_caret` 并清空组词锚点
                 let next_anchor = if is_cjk_pinyin_typing {
-                    existing_anchor.or(prev_caret_opt).or(Some(anchor_c))
+                    existing_anchor.or(effective_prev_caret).or(Some(anchor_c))
                 } else {
                     None
                 };
-                update_session_caret(session, fg_hwnd, Some(curr_c), next_anchor);
+                update_session_caret(session, fg_hwnd, Some(curr_c), curr_gui_caret, next_anchor);
                 if !cells.is_empty() {
                     let dpi = query_dpi_scale_at_point(curr_c.x as i32, curr_c.y as i32);
                     let batch = cells
@@ -930,7 +1515,11 @@ fn try_build_overlay_command(
                                 captured_glyph: cell.glyph,
                                 fallback_char: fallback_ch,
                                 fallback_fg_color: rgb_u8_to_f32(cell.fg_color),
-                                delay_ms: (i as u32) * cfg.stagger_ms,
+                                delay_ms: if is_commit_mode {
+                                    0
+                                } else {
+                                    (i as u32) * cfg.stagger_ms
+                                },
                             }
                         })
                         .collect();
@@ -944,13 +1533,19 @@ fn try_build_overlay_command(
         }
     }
 
-    // 5. 策略 C：严格受几何不变量门控的冷启动首字/换行兜底（绝不重抓同行未前进光标左侧旧字）
-    let is_char_payload = matches!(ev.payload, KeyPayload::Char(_)) || is_password;
+    // 5. 策略 C：严格受几何不变量门控的冷启动首字/空框整词/换行兜底（绝不重抓同行未前进光标左侧旧字）
+    let is_cold_empty_ime_commit = prev_caret_opt.is_none()
+        && curr_caret.is_some()
+        && is_multi_commit
+        && is_cjk_possible
+        && !is_password;
+    let is_char_payload =
+        matches!(ev.payload, KeyPayload::Char(_)) || is_password || is_cold_empty_ime_commit;
     if !should_allow_strategy_c(
         is_final_attempt,
         is_char_payload,
         uia_text_unchanged_pending,
-        prev_caret_opt,
+        effective_prev_caret,
         curr_caret,
         cfg.fallback_to_mouse,
     ) {
@@ -985,13 +1580,67 @@ fn try_build_overlay_command(
     });
 
     if let Some(pos) = fallback_pos {
+        if is_cold_empty_ime_commit {
+            if let Some(c) = curr_caret {
+                let max_w = c.line_height * (MAX_IME_COMMIT_GLYPHS as f32 + 0.5);
+                let mut strip_left = (c.x - max_w).floor() as i32;
+                if let Some(elem) = focused_elem.as_ref() {
+                    // SAFETY: 在 MTA 线程只读查询控件屏幕边界矩形，估算冷启动空框起始左边界。
+                    if let Ok(elem_rect) = unsafe { elem.CurrentBoundingRectangle() } {
+                        let span = c.x - elem_rect.left as f32;
+                        if (4.0..=360.0).contains(&span) {
+                            strip_left = elem_rect.left.max(strip_left);
+                        }
+                    }
+                }
+                let strip_right = c.x.floor() as i32;
+                if strip_right > strip_left + 1 {
+                    let strip_rect = ScreenRect {
+                        left: strip_left,
+                        top: (c.y - 2.0).floor() as i32,
+                        right: strip_right,
+                        bottom: (c.y + c.line_height + 2.0).ceil() as i32,
+                    };
+                    let cells = capture_and_segment_strip(
+                        strip_rect,
+                        c.line_height,
+                        MAX_IME_COMMIT_GLYPHS,
+                        true,
+                        cfg.enable_bg_mask,
+                    );
+                    update_session_caret(session, fg_hwnd, curr_caret, curr_gui_caret, None);
+                    if !cells.is_empty() {
+                        let dpi = query_dpi_scale_at_point(c.x as i32, c.y as i32);
+                        let batch = cells
+                            .into_iter()
+                            .map(|cell| SpawnGlyphEvent {
+                                screen_rect: cell.screen_rect,
+                                dpi_scale: dpi,
+                                bg_color: cell.bg_color,
+                                use_bg_mask: cell.use_bg_mask,
+                                captured_glyph: cell.glyph,
+                                fallback_char: None,
+                                fallback_fg_color: rgb_u8_to_f32(cell.fg_color),
+                                delay_ms: 0,
+                            })
+                            .collect();
+                        return ProbeOutcome::Emit(OverlayCommand::SpawnBatch {
+                            events: batch,
+                            is_ime_commit: true,
+                        });
+                    }
+                    return ProbeOutcome::DoneNoOp;
+                }
+            }
+        }
+
         let ch = if is_password {
             Some('•')
         } else {
             fallback_chars.last().copied()
         };
         if let Some(ch) = ch {
-            if ime_mode == ImeMode::CjkNative
+            if is_cjk_possible
                 && !ev.is_vk_packet
                 && ev.payload != KeyPayload::SpaceOrCommit
                 && is_pinyin_char(ch)
@@ -1001,12 +1650,13 @@ fn try_build_overlay_command(
                     session,
                     fg_hwnd,
                     curr_caret,
+                    curr_gui_caret,
                     existing_anchor.or(prev_caret_opt),
                 );
                 return ProbeOutcome::DoneNoOp;
             }
 
-            update_session_caret(session, fg_hwnd, curr_caret, None);
+            update_session_caret(session, fg_hwnd, curr_caret, curr_gui_caret, None);
             let dpi = query_dpi_scale_at_point(pos.x as i32, pos.y as i32);
             let est_w = if ch.is_ascii() {
                 (pos.line_height * 0.56).round().max(9.0) as i32
@@ -1070,12 +1720,16 @@ fn update_session_caret(
     session: &mut Option<FocusSession>,
     fg_hwnd: HWND,
     caret: Option<CaretRect>,
+    gui_caret: Option<CaretRect>,
     composition_anchor_caret: Option<CaretRect>,
 ) {
     if let Some(s) = session.as_mut() {
         if s.hwnd == fg_hwnd.0 as isize {
             s.prev_caret = caret;
+            s.prev_gui_caret = gui_caret;
             s.composition_anchor_caret = composition_anchor_caret;
+            s.preedit_visual_right = None;
+            s.last_preedit_strip = None;
             s.updated_at = Instant::now();
             return;
         }
@@ -1085,7 +1739,10 @@ fn update_session_caret(
         prev_tail: Vec::new(),
         has_uia_text: false,
         prev_caret: caret,
+        prev_gui_caret: gui_caret,
         composition_anchor_caret,
+        preedit_visual_right: None,
+        last_preedit_strip: None,
         updated_at: Instant::now(),
     });
 }
@@ -1212,6 +1869,7 @@ fn build_uia_diff_batch(
     non_ws_inserted: &[(usize, char)],
     barrier_caret: Option<CaretRect>,
     curr_caret: Option<CaretRect>,
+    is_ime_commit: bool,
     cfg: &Config,
 ) -> (Vec<SpawnGlyphEvent>, bool, bool) {
     let tail_len = curr_tail.len();
@@ -1298,10 +1956,8 @@ fn build_uia_diff_batch(
                     }
                 }
             }
-            // SAFETY: 将 End 收拢到当前 Start，准备继续往左扫描。
-            let _ = unsafe {
-                cursor.MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, -1)
-            };
+            // 将 End 精确收拢到当前 Start，兼容各类 UIA 提供者继续往左扫描。
+            collapse_range_to_start_if_non_empty(&cursor);
         }
 
         current_offset_from_end = steps_back;
@@ -1318,10 +1974,14 @@ fn build_uia_diff_batch(
         }
     }
 
-    // 恢复从左到右顺序分配 `delay_ms = i * cfg.stagger_ms`
+    // 恢复从左到右顺序：中文整词提交所有字 delay_ms = 0 同步一起浮一次；常规连续输入保持 stagger_ms
     measured.sort_by_key(|item| item.0);
     for (i, (_, ch, rect, dpi)) in measured.into_iter().enumerate() {
-        let delay_ms = (i as u32) * cfg.stagger_ms;
+        let delay_ms = if is_ime_commit {
+            0
+        } else {
+            (i as u32) * cfg.stagger_ms
+        };
         if let Some(cell) = capture_single_char_cell(rect, cfg.enable_bg_mask) {
             results.push(SpawnGlyphEvent {
                 screen_rect: cell.screen_rect,
@@ -1390,18 +2050,40 @@ fn query_text_range_screen_rect(range: &IUIAutomationTextRange) -> Option<Screen
     last_valid
 }
 
-/// 滑动窗口版字符级 Diff（支持普通追加、中间插入、中文拼音替换、满 40 字窗口左移/右移双向对齐、
-/// 步长变化对齐，以及跨段落/占位符不相交文本防重放保护）。
+/// 滑动窗口版字符级 Diff（默认冷启动防重放语义封装，供测试直接调用）。
 ///
 /// 返回 `curr` 中所有属于本次新增部分的字符索引列表（按升序排列，最多截取最后 `max_stagger` 个）。
+#[cfg(test)]
 pub fn diff_tail_chars(prev: &[char], curr: &[char], max_stagger: usize) -> Vec<usize> {
+    diff_tail_chars_with_baseline(prev, curr, false, false, max_stagger)
+}
+
+/// 带已知基线语义的滑动窗口字符级 Diff：
+/// - `prev_known_empty`: 明确观测到前一状态为空输入框时，一次提交整词应完整返回全部新字符；
+/// - `allow_disjoint_commit`: 本次确为不超过词组上限的中文整词提交时，即使切换聊天或带占位符也可完整返回新词。
+pub(crate) fn diff_tail_chars_with_baseline(
+    prev: &[char],
+    curr: &[char],
+    prev_known_empty: bool,
+    allow_disjoint_commit: bool,
+    max_stagger: usize,
+) -> Vec<usize> {
     if curr.is_empty() || max_stagger == 0 || prev == curr {
         return Vec::new();
     }
 
     if prev.is_empty() {
-        let start = curr.len().saturating_sub(1);
-        return (start..curr.len()).collect();
+        let mut indices = if prev_known_empty || allow_disjoint_commit {
+            (0..curr.len()).collect::<Vec<_>>()
+        } else {
+            let start = curr.len().saturating_sub(1);
+            (start..curr.len()).collect::<Vec<_>>()
+        };
+        if indices.len() > max_stagger {
+            let drop_n = indices.len() - max_stagger;
+            indices.drain(0..drop_n);
+        }
+        return indices;
     }
 
     // 候选方案 1：标准前后缀精确 Diff
@@ -1489,7 +2171,7 @@ pub fn diff_tail_chars(prev: &[char], curr: &[char], max_stagger: usize) -> Vec<
             if prefix == 0 {
                 let prev_all_pinyin_or_ws =
                     prev.iter().all(|c| is_pinyin_char(*c) || c.is_whitespace());
-                if prev_all_pinyin_or_ws {
+                if prev_all_pinyin_or_ws || allow_disjoint_commit {
                     std_idx
                 } else {
                     // 跨段落/占位符切换导致前后完全不相交，绝不重放整段旧汉字，最多取末尾 1 字
@@ -2200,5 +2882,111 @@ mod tests {
         assert!(is_line_changed(p, wrapped_down));
         assert!(is_line_changed(p, pushed_up));
         assert!(!is_line_changed(p, jitter_same_line));
+    }
+
+    #[test]
+    fn narrow_glyph_at_barrier_and_preedit_pixel_diff_gating() {
+        let barrier = CaretRect {
+            x: 240.0,
+            y: 300.0,
+            line_height: 20.0,
+        };
+        // 紧贴 barrier.x 起始、宽度仅 2px 的窄字母 (`i`/`l`) 绝不能被误拦
+        let narrow_at_barrier = ScreenRect {
+            left: 240,
+            top: 300,
+            right: 242,
+            bottom: 320,
+        };
+        assert!(!is_rect_before_barrier(narrow_at_barrier, barrier));
+
+        // 严格位于 barrier 左侧的旧汉字（即便右边缘正好抵到 240）仍被拦截
+        let prev_cjk_touching = ScreenRect {
+            left: 222,
+            top: 300,
+            right: 240,
+            bottom: 320,
+        };
+        assert!(is_rect_before_barrier(prev_cjk_touching, barrier));
+
+        // 策略 B-Preedit 门控：
+        // - Chromium (has_uia_caret_range = true) 第 0 轮让给策略 A，绝不抢占
+        assert!(!should_try_preedit_pixel_diff(
+            true, false, true, false, true, true, 0
+        ));
+        // - 第 1 轮 UIA 仍滞后且光标未动时可接管兜底
+        assert!(should_try_preedit_pixel_diff(
+            true, false, true, false, true, true, 1
+        ));
+        // - 微信等无 UIA CaretRange (has_uia_caret_range = false) 第 0 轮起即可执行像素 Diff
+        assert!(should_try_preedit_pixel_diff(
+            true, false, true, false, true, false, 0
+        ));
+        // - 光标已经右移、非拼音键、密码框或关闭拼音动效时绝不触发
+        assert!(!should_try_preedit_pixel_diff(
+            true, false, true, true, true, false, 0
+        ));
+        assert!(!should_try_preedit_pixel_diff(
+            false, false, true, false, true, false, 0
+        ));
+        assert!(!should_try_preedit_pixel_diff(
+            true, true, true, false, true, false, 0
+        ));
+        assert!(!should_try_preedit_pixel_diff(
+            true, false, false, false, true, false, 0
+        ));
+    }
+
+    #[test]
+    fn empty_box_multi_char_commit_animates_all_chars_not_just_last() {
+        let nihao: Vec<char> = "你好".chars().collect();
+        let xlzx: Vec<char> = "心理咨询".chars().collect();
+        let placeholder: Vec<char> = "输入消息".chars().collect();
+
+        // 1. 已知空框一次提交多个汉字：必须完整返回所有索引，绝不能丢掉左侧汉字只剩末字
+        assert_eq!(
+            diff_tail_chars_with_baseline(&[], &nihao, true, false, MAX_BULK_INSERT_CHARS + 1),
+            vec![0, 1]
+        );
+        assert_eq!(
+            diff_tail_chars_with_baseline(&[], &xlzx, true, false, MAX_BULK_INSERT_CHARS + 1),
+            vec![0, 1, 2, 3]
+        );
+
+        // 2. 空框冷启动整词提交（未先 seed 到空文本基线，但确认是中文整词提交）：完整返回 [0, 1, 2, 3]
+        assert_eq!(
+            diff_tail_chars_with_baseline(&[], &xlzx, false, true, MAX_BULK_INSERT_CHARS + 1),
+            vec![0, 1, 2, 3]
+        );
+
+        // 3. 空框带占位符 / 微信同一主窗口切换聊天后首词提交：完整返回 [0, 1, 2, 3]
+        assert_eq!(
+            diff_tail_chars_with_baseline(
+                &placeholder,
+                &xlzx,
+                false,
+                true,
+                MAX_BULK_INSERT_CHARS + 1
+            ),
+            vec![0, 1, 2, 3]
+        );
+
+        // 4. 防回抖保护仍生效：非空旧文档单字冷启动、以及占位符误切仍只取末尾 1 字
+        assert_eq!(
+            diff_tail_chars_with_baseline(&[], &xlzx, false, false, MAX_BULK_INSERT_CHARS + 1),
+            vec![3]
+        );
+        let ds_prev: Vec<char> = "给 DeepSeek 发送消息".chars().collect();
+        let ds_curr: Vec<char> = "前面已经写好的中文n".chars().collect();
+        assert_eq!(
+            diff_tail_chars_with_baseline(
+                &ds_prev,
+                &ds_curr,
+                false,
+                false,
+                MAX_BULK_INSERT_CHARS + 1
+            ),
+            vec![ds_curr.len() - 1]
+        );
     }
 }
