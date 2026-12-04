@@ -1,0 +1,128 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">字母跳动</string>
+    <string name="accessibility_service_description">字母跳动纯本地打字动效无障碍服务：仅在输入时提取局部字符位置并在屏幕叠加灵动上浮粒子；绝不联网、绝不记录明文按键。</string>
+
+    <!-- Header & Status Card -->
+    <string name="header_subtitle">纯本地打字动效</string>
+    <string name="status_global_running">全局动效运行中</string>
+    <string name="status_global_paused">全局动效已暂停</string>
+    <string name="status_preview_mode">未开启无障碍服务（当前为应用内预览模式）</string>
+    <string name="status_diagnostics_template">已触发 %1$d 次动效 · 策略: %2$s</string>
+    <string name="status_diagnostics_preview_hint">仅在当前试验场输入框本地预览，开启无障碍服务后可在全部 App 生效</string>
+    <string name="switch_global_enabled_title">全局动效总开关</string>
+    <string name="switch_global_enabled_desc">控制无障碍叠加层与快捷控制是否启用字符上浮</string>
+    <string name="btn_open_accessibility">前往开启无障碍服务</string>
+    <string name="guide_accessibility_steps">1. 点击上方按钮打开系统无障碍设置\n2. 在无障碍设置中找到「字母跳动」并开启即可在任意 App 生效</string>
+    <string name="accessibility_settings_unavailable">无法直接打开无障碍设置，请手动前往系统设置 &gt; 无障碍中开启「字母跳动」</string>
+
+    <!-- Notification permission banner (Android 13+) -->
+    <string name="notif_perm_banner_title">建议开启通知权限以使用状态栏快捷控制</string>
+    <string name="notif_perm_banner_desc">开启“状态栏常驻快捷控制”后，可直接在通知栏一键暂停或清屏</string>
+    <string name="btn_grant_notification">立即授权</string>
+    <string name="notif_perm_granted">通知权限已开启</string>
+    <string name="notif_perm_denied">未授予通知权限，状态栏快捷控制暂不可显示</string>
+
+    <!-- Playground Card -->
+    <string name="section_playground_title">实时打字动效试验场</string>
+    <string name="playground_mode_local">本地实时预览中</string>
+    <string name="playground_mode_global_yield">全局服务运行中 · 本地预览已让位</string>
+    <string name="playground_input_label">普通文本输入预览（支持英文、拼音与中文整词上屏）</string>
+    <string name="playground_input_hint">在这里输入文字试试：hello、中文拼音或快速连续打字…</string>
+    <string name="btn_toggle_password_preview_show">展开密码框静默测试</string>
+    <string name="btn_toggle_password_preview_hide">收起密码框静默测试</string>
+    <string name="playground_password_label">密码框静默测试（密码框已自动禁用，不会触发动效）</string>
+    <string name="playground_password_hint">输入任意密码字符，验证不会触发任何上浮动画</string>
+
+    <!-- Core Animation Sliders Card -->
+    <string name="section_core_animation_title">核心动效参数</string>
+    <string name="btn_reset_defaults">恢复默认</string>
+    <string name="msg_reset_defaults_done">已恢复默认动效与偏好参数</string>
+    <string name="preset_group_label">动效预设风格</string>
+    <string name="preset_pure_float">纯净上浮</string>
+    <string name="preset_lively_jitter">灵动微抖</string>
+    <string name="preset_bouncy_joy">弹跳欢快</string>
+    <string name="preset_soft_breathe">柔和呼吸</string>
+
+    <string name="label_duration">动画时长</string>
+    <string name="label_float_distance">上浮距离</string>
+    <string name="label_jitter_amplitude">水平抖动幅度</string>
+    <string name="label_jitter_rotation">旋转抖动角度</string>
+
+    <string name="unit_ms_fmt">%1$d ms</string>
+    <string name="unit_dp_fmt">%1$.1f dp</string>
+    <string name="unit_deg_fmt">%1$.1f °</string>
+    <string name="unit_percent_fmt">%1$d%%</string>
+    <string name="unit_sp_fmt">%1$.0f sp</string>
+
+    <!-- Advanced & Privacy Card -->
+    <string name="section_advanced_title">高级渲染与隐私设置</string>
+    <string name="label_performance_tier">刷新率性能档位</string>
+    <string name="tier_high">高刷 120FPS</string>
+    <string name="tier_balanced">均衡 60FPS</string>
+    <string name="tier_eco">省电 30FPS</string>
+
+    <string name="label_stagger">错峰延迟</string>
+    <string name="label_opacity">总体不透明度</string>
+    <string name="label_font_size">兜底字号</string>
+
+    <string name="label_fallback_bg_tone">兜底背景色调</string>
+    <string name="fallback_bg_tone_value">纯白 (#FFFFFF) · 适配主流聊天框</string>
+
+    <string name="switch_bg_mask_title">底层背景遮罩防重影</string>
+    <string name="switch_bg_mask_desc">纯色背景时短暂覆盖原字符位置，呈现破土跃升感</string>
+    <string name="switch_ime_pinyin_title">中文输入法拼音动效</string>
+    <string name="switch_ime_pinyin_desc">关闭后仅在中文整词上屏时触发动效，隐藏输入过程中的拼音字母</string>
+    <string name="switch_fullscreen_title">全屏自动暂停</string>
+    <string name="switch_fullscreen_desc">在全屏游戏、横屏视频等场景自动暂停叠加层渲染</string>
+    <string name="switch_keep_alive_notif_title">状态栏常驻快捷控制</string>
+    <string name="switch_keep_alive_notif_desc">显示低打扰常规通知，支持随时暂停/恢复或一键清屏</string>
+    <string name="switch_boot_start_title">开机自动启动</string>
+    <string name="switch_boot_start_desc">设备重启完成后自动恢复快捷控制状态与配置</string>
+
+    <string name="label_password_auto_disable">密码框自动禁用</string>
+    <string name="password_auto_disable_desc">检测到密码框时自动停用所有动效，绝不读取任何内容</string>
+
+    <string name="btn_manage_blacklist">管理应用黑名单</string>
+    <string name="blacklist_summary_fmt">已屏蔽 %1$d 个应用</string>
+
+    <string name="btn_export_json">导出配置 JSON</string>
+    <string name="btn_import_json">导入配置 JSON</string>
+
+    <!-- Blacklist Dialog -->
+    <string name="dialog_blacklist_title">应用黑名单管理</string>
+    <string name="dialog_blacklist_subtitle">黑名单内的应用输入时不会触发任何动画效果（默认已保护常见密码管理器与大型游戏）</string>
+    <string name="blacklist_manual_hint">输入包名，如 com.example.app</string>
+    <string name="btn_add_package">添加</string>
+    <string name="blacklist_section_current_fmt">当前黑名单（%1$d）</string>
+    <string name="blacklist_empty_hint">当前暂无屏蔽的应用包名</string>
+    <string name="blacklist_section_installed">从已安装应用选择</string>
+    <string name="blacklist_search_hint">搜索应用名称或包名…</string>
+    <string name="blacklist_installed_empty">未找到匹配的已安装应用</string>
+    <string name="blacklist_invalid_pkg">请输入合法的应用包名（不含空格）</string>
+    <string name="blacklist_duplicate_pkg">该包名已在黑名单中</string>
+    <string name="blacklist_app_status_added">已屏蔽</string>
+    <string name="blacklist_app_status_add">屏蔽</string>
+    <string name="btn_close">完成</string>
+    <string name="cd_remove_package">从黑名单移除</string>
+
+    <!-- JSON Export / Import Dialogs -->
+    <string name="dialog_export_json_title">导出配置 JSON</string>
+    <string name="dialog_export_json_hint">纯本地配置快照，可备份或分享给其他设备</string>
+    <string name="btn_copy_clipboard">复制到剪贴板</string>
+    <string name="msg_json_copied">已复制配置 JSON 到剪贴板</string>
+    <string name="dialog_import_json_title">导入配置 JSON</string>
+    <string name="dialog_import_json_hint">在此粘贴导出的 JSON 配置文本</string>
+    <string name="btn_paste_clipboard">从剪贴板粘贴</string>
+    <string name="btn_apply_import">导入并应用</string>
+    <string name="msg_clipboard_empty">剪贴板为空</string>
+    <string name="msg_json_import_success">配置导入成功，已立即生效</string>
+    <string name="msg_json_import_error_fmt">导入失败：%1$s</string>
+
+    <!-- Generic Dialog Buttons -->
+    <string name="btn_cancel">取消</string>
+
+    <!-- Footer Privacy Card -->
+    <string name="privacy_footer_title">100% 纯本地 · 零网络权限隐私承诺</string>
+    <string name="privacy_footer_body">字母跳动完全在本地离线运行，安装包未申请任何网络权限（无 INTERNET 权限），绝不上传数据，也绝不会记录、存储或回传您的按键明文与密码内容。</string>
+</resources>

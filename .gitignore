@@ -3,3 +3,10 @@
 **/*.rs.bk
 *.pdb
 config.toml
+android/local.properties
+android/.gradle/
+android/**/build/
+android/*.jks
+android/keystore.properties
+android/.idea/
+
