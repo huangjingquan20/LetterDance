@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Brand & Primary Palette (Light) -->
+    <color name="md_theme_primary">#2563EB</color>
+    <color name="md_theme_onPrimary">#FFFFFF</color>
+    <color name="md_theme_primaryContainer">#DBEAFE</color>
+    <color name="md_theme_onPrimaryContainer">#1E3A8A</color>
+
+    <color name="md_theme_secondary">#475569</color>
+    <color name="md_theme_onSecondary">#FFFFFF</color>
+    <color name="md_theme_secondaryContainer">#E2E8F0</color>
+    <color name="md_theme_onSecondaryContainer">#1E293B</color>
+
+    <color name="md_theme_tertiary">#0284C7</color>
+    <color name="md_theme_onTertiary">#FFFFFF</color>
+    <color name="md_theme_tertiaryContainer">#E0F2FE</color>
+    <color name="md_theme_onTertiaryContainer">#0C4A6E</color>
+
+    <color name="md_theme_error">#DC2626</color>
+    <color name="md_theme_onError">#FFFFFF</color>
+    <color name="md_theme_errorContainer">#FEE2E2</color>
+    <color name="md_theme_onErrorContainer">#7F1D1D</color>
+
+    <color name="md_theme_background">#FFFFFF</color>
+    <color name="md_theme_onBackground">#111827</color>
+    <color name="md_theme_surface">#FFFFFF</color>
+    <color name="md_theme_onSurface">#111827</color>
+    <color name="md_theme_surfaceVariant">#E2E8F0</color>
+    <color name="md_theme_onSurfaceVariant">#4B5563</color>
+    <color name="md_theme_surfaceContainerLowest">#FFFFFF</color>
+    <color name="md_theme_surfaceContainerLow">#F9FAFB</color>
+    <color name="md_theme_surfaceContainer">#F3F4F6</color>
+    <color name="md_theme_surfaceContainerHigh">#E5E7EB</color>
+    <color name="md_theme_outline">#94A3B8</color>
+    <color name="md_theme_outlineVariant">#E5E7EB</color>
+
+    <!-- Semantic Status Badges -->
+    <color name="status_active_bg">#DCFCE7</color>
+    <color name="status_active_fg">#15803D</color>
+    <color name="status_active_dot">#16A34A</color>
+
+    <color name="status_paused_bg">#FEF3C7</color>
+    <color name="status_paused_fg">#B45309</color>
+    <color name="status_paused_dot">#D97706</color>
+
+    <color name="status_preview_bg">#DBEAFE</color>
+    <color name="status_preview_fg">#1D4ED8</color>
+    <color name="status_preview_dot">#3B82F6</color>
+
+    <color name="banner_warn_bg">#FFF7ED</color>
+    <color name="banner_warn_fg">#9A3412</color>
+    <color name="banner_warn_stroke">#FDBA74</color>
+
+    <color name="playground_surface">#FFFFFF</color>
+    <color name="playground_stroke">#D1D5DB</color>
+
+    <color name="privacy_card_bg">#ECFDF5</color>
+    <color name="privacy_card_fg">#065F46</color>
+    <color name="privacy_card_stroke">#A7F3D0</color>
+</resources>
