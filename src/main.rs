@@ -14,6 +14,7 @@ mod animator;
 mod capture;
 mod caret_locator;
 mod config;
+mod env_check;
 mod input_hook;
 mod overlay;
 mod settings_ui;
@@ -25,18 +26,21 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::Receiver;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, WPARAM,
+};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
-    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Shell::NIN_SELECT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, IsDialogMessageW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, IsChild, IsDialogMessageW,
     MsgWaitForMultipleObjects, PeekMessageW, PostQuitMessage, RegisterClassExW, TranslateMessage,
     MSG, PM_REMOVE, QS_ALLINPUT, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY,
     WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MBUTTONUP, WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED,
@@ -45,13 +49,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use animator::Animator;
 use caret_locator::{CaretLocatorHandle, OverlayCommand};
 use config::{is_autostart_enabled, set_autostart, Config, PerformanceTier};
+use env_check::{open_or_focus_env_check, EnvCheckWindowManager};
 use input_hook::InputHookHandle;
 use overlay::OverlayRenderer;
 use settings_ui::{open_or_focus_settings, SettingsWindowManager};
 use tray::{
-    open_config_file, TrayManager, CMD_EXIT, CMD_OPEN_CONFIG, CMD_OPEN_SETTINGS,
-    CMD_RELOAD_CONFIG, CMD_TIER_BALANCED, CMD_TIER_ECO, CMD_TIER_HIGH, CMD_TOGGLE_AUTOSTART,
-    CMD_TOGGLE_ENABLED, HOTKEY_TOGGLE_ID, WM_APP_TRAY, WM_APP_WAKE,
+    open_config_file, TrayManager, CMD_EXIT, CMD_OPEN_CONFIG, CMD_OPEN_ENV_CHECK,
+    CMD_OPEN_SETTINGS, CMD_RELOAD_CONFIG, CMD_SYNC_UI_STATE, CMD_TIER_BALANCED, CMD_TIER_ECO,
+    CMD_TIER_HIGH, CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_ENABLED, HOTKEY_TOGGLE_ID, WM_APP_TRAY,
+    WM_APP_WAKE,
 };
 use win_raii::{current_module_instance, OwnedHandle, OwnedWindow};
 
@@ -64,8 +70,11 @@ struct AppContext {
     config: Arc<RwLock<Config>>,
     config_path: PathBuf,
     enabled_flag: Arc<AtomicBool>,
+    control_hwnd: HWND,
+    capture_excluded: bool,
     tray: Option<TrayManager>,
     settings: SettingsWindowManager,
+    env_check: EnvCheckWindowManager,
     overlay: OverlayRenderer,
     animator: Animator,
     should_quit: bool,
@@ -87,18 +96,41 @@ impl AppContext {
         if let Some(ref mut tray) = self.tray {
             tray.update_state(new_val);
         }
+        self.env_check.sync_from_config();
     }
 
     fn set_tier(&mut self, tier: PerformanceTier) {
-        let mut guard = self.config.write().expect("config lock poisoned");
-        guard.performance_tier = tier;
-        let _ = guard.save_to(&self.config_path);
+        {
+            let mut guard = self.config.write().expect("config lock poisoned");
+            guard.performance_tier = tier;
+            let _ = guard.save_to(&self.config_path);
+        }
+        self.env_check.sync_from_config();
+    }
+
+    fn sync_ui_from_memory(&mut self) {
+        let enabled = self
+            .config
+            .read()
+            .expect("config lock poisoned")
+            .enabled;
+        self.enabled_flag.store(enabled, Ordering::Release);
+        self.settings.sync_from_config();
+        self.env_check.sync_from_config();
+        if !enabled {
+            self.animator = Animator::new();
+            self.overlay.hide();
+        }
+        if let Some(ref mut tray) = self.tray {
+            tray.update_state(enabled);
+        }
     }
 
     fn reload_config(&mut self) {
         let (fresh, path) = Config::load_or_create();
         self.config_path = path.clone();
-        self.settings.update_config_path(path);
+        self.settings.update_config_path(path.clone());
+        self.env_check.update_config_path(path);
         let enabled = fresh.enabled;
         {
             let mut guard = self.config.write().expect("config lock poisoned");
@@ -107,6 +139,7 @@ impl AppContext {
         self.enabled_flag.store(enabled, Ordering::Release);
         self.overlay.clear_font_cache();
         self.settings.sync_from_config();
+        self.env_check.sync_from_config();
         if !enabled {
             self.animator = Animator::new();
             self.overlay.hide();
@@ -121,28 +154,103 @@ thread_local! {
     static APP_CTX: RefCell<Option<Rc<RefCell<AppContext>>>> = const { RefCell::new(None) };
 }
 
+fn parse_wait_pid_arg<I, S>(args: I) -> Option<u32>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut iter = args.into_iter().skip(1);
+    while let Some(arg) = iter.next() {
+        let s = arg.as_ref();
+        if s == "--wait-pid" {
+            return iter.next().and_then(|v| v.as_ref().trim().parse::<u32>().ok());
+        }
+        if let Some(rest) = s.strip_prefix("--wait-pid=") {
+            return rest.trim().parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MutexAttempt<T> {
+    Acquired(T),
+    Contended,
+    Fatal,
+}
+
+fn retry_acquire_mutex<T, F>(
+    wait_for_handoff: bool,
+    timeout: Duration,
+    poll_interval: Duration,
+    mut try_once: F,
+) -> Option<T>
+where
+    F: FnMut() -> MutexAttempt<T>,
+{
+    let deadline = if wait_for_handoff {
+        Instant::now() + timeout
+    } else {
+        Instant::now()
+    };
+
+    loop {
+        match try_once() {
+            MutexAttempt::Acquired(val) => return Some(val),
+            MutexAttempt::Contended => {
+                if wait_for_handoff && Instant::now() < deadline {
+                    std::thread::sleep(poll_interval);
+                    continue;
+                }
+                return None;
+            }
+            MutexAttempt::Fatal => return None,
+        }
+    }
+}
+
+fn acquire_single_instance_mutex(wait_for_handoff: bool) -> Option<OwnedHandle> {
+    retry_acquire_mutex(
+        wait_for_handoff,
+        Duration::from_secs(4),
+        Duration::from_millis(50),
+        || {
+            // SAFETY: 创建本地会话作用域互斥锁，`OwnedHandle` 保证进程退出时释放。
+            let mutex_handle = unsafe {
+                CreateMutexW(None, false, w!("Local\\LetterDance_SingleInstance_V1"))
+            };
+            match mutex_handle {
+                Ok(h) => {
+                    // SAFETY: 紧随 `CreateMutexW` 查询 `GetLastError` 检查是否已存在实例。
+                    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+                        let _guard = OwnedHandle(h);
+                        MutexAttempt::Contended
+                    } else {
+                        MutexAttempt::Acquired(OwnedHandle(h))
+                    }
+                }
+                // 当高权限实例（管理员）尚在退出过程中持有互斥锁时，非提权/跨完整性级别打开会返回 `ERROR_ACCESS_DENIED`，
+                // 属于正常的进程切换竞争，必须与 `ERROR_ALREADY_EXISTS` 一样继续等待释放。
+                Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => MutexAttempt::Contended,
+                Err(_) => MutexAttempt::Fatal,
+            }
+        },
+    )
+}
+
 fn main() {
-    // 1. 最早阶段启用 Per-Monitor V2 DPI 感知，确保所有屏坐标与显示器 DPI 获取准确无误。
+    // 1. 最早阶段启用 Per-Monitor V2 DPI 感知，并在 Win10 1607 等旧系统上自动回退 V1。
     // SAFETY: 进程尚未创建任何窗口前调用 `SetProcessDpiAwarenessContext`。
     unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_err() {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+        }
     }
 
-    // 2. 单实例互斥锁保护，防止重复启动多个托盘实例和钩子。
-    // SAFETY: 创建本地会话作用域互斥锁，`OwnedHandle` 保证进程退出时释放。
-    let mutex_handle = unsafe {
-        CreateMutexW(None, false, w!("Local\\LetterDance_SingleInstance_V1"))
-    };
-    let _single_instance = match mutex_handle {
-        Ok(h) => {
-            // SAFETY: 紧随 `CreateMutexW` 查询 `GetLastError` 检查是否已存在实例。
-            if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-                let _guard = OwnedHandle(h);
-                return;
-            }
-            OwnedHandle(h)
-        }
-        Err(_) => return,
+    // 2. 单实例互斥锁保护；若带 `--wait-pid`（提权重启移交），短暂等待旧实例退出释放锁。
+    let wait_handoff = parse_wait_pid_arg(std::env::args()).is_some();
+    let Some(_single_instance) = acquire_single_instance_mutex(wait_handoff) else {
+        return;
     };
 
     // 3. 加载或生成本地 `config.toml`。
@@ -191,19 +299,24 @@ fn main() {
         Ok(o) => o,
         Err(_) => return,
     };
+    let capture_excluded = overlay.is_capture_excluded();
     let tray = TrayManager::new(control_hwnd.hwnd(), initial_enabled).ok();
     if let Some(ref t) = tray {
         TASKBAR_CREATED_MSG.store(t.taskbar_created_msg(), Ordering::Release);
     }
 
     let settings = SettingsWindowManager::new(Arc::clone(&shared_cfg), config_path.clone());
+    let env_check = EnvCheckWindowManager::new();
 
     let ctx = Rc::new(RefCell::new(AppContext {
         config: Arc::clone(&shared_cfg),
         config_path,
         enabled_flag: Arc::clone(&enabled_flag),
+        control_hwnd: control_hwnd.hwnd(),
+        capture_excluded,
         tray,
         settings,
+        env_check,
         overlay,
         animator: Animator::new(),
         should_quit: false,
@@ -244,13 +357,31 @@ fn main() {
     // 7. 运行双态（0% 空闲 CPU）主事件与动画循环。
     run_main_event_loop(&ctx, &cmd_rx);
 
-    // 8. 按严格顺序优雅关闭：先摘除钩子与关闭输入通道 -> 退出定位线程 -> 关闭设置窗 -> 清理托盘与窗口上下文。
+    // 8. 按严格顺序优雅关闭：先摘除钩子与关闭输入通道 -> 退出定位线程 -> 关闭设置与自检窗 -> 清理托盘与窗口上下文。
     hook_handle.stop();
     locator_handle.stop();
     ctx.borrow().settings.close();
+    ctx.borrow().env_check.close();
     APP_CTX.with(|slot| {
         *slot.borrow_mut() = None;
     });
+}
+
+fn dispatch_dialog_message(ctx: &Rc<RefCell<AppContext>>, msg: &MSG) -> bool {
+    let dialog_hwnds = {
+        let state = ctx.borrow();
+        [state.settings.active_hwnd(), state.env_check.active_hwnd()]
+    };
+    for dlg in dialog_hwnds.into_iter().flatten() {
+        // SAFETY: 仅当消息目标属于该无模式对话框本身或其直接/嵌套子控件时才交由 `IsDialogMessageW` 处理，
+        // 避免多个窗口同时打开时互相抢夺键盘焦点消息。
+        let belongs_to_dlg =
+            msg.hwnd == dlg || unsafe { IsChild(dlg, msg.hwnd).as_bool() };
+        if belongs_to_dlg && unsafe { IsDialogMessageW(dlg, msg) }.as_bool() {
+            return true;
+        }
+    }
+    false
 }
 
 fn run_main_event_loop(ctx: &Rc<RefCell<AppContext>>, cmd_rx: &Receiver<OverlayCommand>) {
@@ -275,12 +406,7 @@ fn run_main_event_loop(ctx: &Rc<RefCell<AppContext>>, cmd_rx: &Receiver<OverlayC
             if !has_msg {
                 break;
             }
-            let dialog_hwnd = ctx.borrow().settings.active_hwnd();
-            // SAFETY: 若设置小窗已打开，优先由 `IsDialogMessageW` 处理 Esc / Tab / Enter / 方向键等对话框按键。
-            let handled_by_dialog = dialog_hwnd
-                .map(|sh| unsafe { IsDialogMessageW(sh, &msg) }.as_bool())
-                .unwrap_or(false);
-            if !handled_by_dialog {
+            if !dispatch_dialog_message(ctx, &msg) {
                 // SAFETY: 翻译与分发系统窗口消息至 `control_wnd_proc`。
                 unsafe {
                     let _ = TranslateMessage(&msg);
@@ -295,12 +421,7 @@ fn run_main_event_loop(ctx: &Rc<RefCell<AppContext>>, cmd_rx: &Receiver<OverlayC
                     ctx.borrow_mut().should_quit = true;
                     break;
                 }
-                let dialog_hwnd = ctx.borrow().settings.active_hwnd();
-                // SAFETY: 同上，优先交由设置小窗消费键盘导航消息。
-                let handled_by_dialog = dialog_hwnd
-                    .map(|sh| unsafe { IsDialogMessageW(sh, &msg) }.as_bool())
-                    .unwrap_or(false);
-                if !handled_by_dialog {
+                if !dispatch_dialog_message(ctx, &msg) {
                     // SAFETY: 标准消息派发。
                     unsafe {
                         let _ = TranslateMessage(&msg);
@@ -373,6 +494,20 @@ fn dispatch_menu_command(rc: &Rc<RefCell<AppContext>>, cmd_id: u16) -> bool {
             };
             open_or_focus_settings(cfg, path);
         }
+        CMD_OPEN_ENV_CHECK => {
+            // 同理先释放 `AppContext` 借用，避免自检窗口创建消息同步回流触发 `RefCell` 重入。
+            let (cfg, path, flag, ctrl_hwnd, cap_excluded) = {
+                let state = rc.borrow();
+                (
+                    Arc::clone(&state.config),
+                    state.config_path.clone(),
+                    Arc::clone(&state.enabled_flag),
+                    state.control_hwnd,
+                    state.capture_excluded,
+                )
+            };
+            open_or_focus_env_check(cfg, path, flag, ctrl_hwnd, cap_excluded);
+        }
         CMD_TIER_HIGH => rc.borrow_mut().set_tier(PerformanceTier::High),
         CMD_TIER_BALANCED => rc.borrow_mut().set_tier(PerformanceTier::Balanced),
         CMD_TIER_ECO => rc.borrow_mut().set_tier(PerformanceTier::Eco),
@@ -385,6 +520,7 @@ fn dispatch_menu_command(rc: &Rc<RefCell<AppContext>>, cmd_id: u16) -> bool {
             open_config_file(&path, &cfg);
         }
         CMD_RELOAD_CONFIG => rc.borrow_mut().reload_config(),
+        CMD_SYNC_UI_STATE => rc.borrow_mut().sync_ui_from_memory(),
         CMD_TOGGLE_AUTOSTART => {
             let current = is_autostart_enabled();
             let _ = set_autostart(!current);
@@ -484,5 +620,60 @@ unsafe extern "system" fn control_wnd_proc(
     } else {
         // SAFETY: 未拦截的窗口消息交由系统默认处理。
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_pid_arg_parser_extracts_valid_pid() {
+        assert_eq!(parse_wait_pid_arg(["letter_dance.exe"]), None);
+        assert_eq!(
+            parse_wait_pid_arg(["letter_dance.exe", "--wait-pid", "12345"]),
+            Some(12345)
+        );
+        assert_eq!(
+            parse_wait_pid_arg(["letter_dance.exe", "--wait-pid=9876"]),
+            Some(9876)
+        );
+        assert_eq!(
+            parse_wait_pid_arg(["letter_dance.exe", "--wait-pid", "not-a-pid"]),
+            None
+        );
+    }
+
+    #[test]
+    fn mutex_retry_handles_access_denied_handoff_until_previous_instance_exits() {
+        let mut calls = 0usize;
+        let res_no_wait = retry_acquire_mutex(
+            false,
+            Duration::from_millis(200),
+            Duration::from_millis(5),
+            || {
+                calls += 1;
+                MutexAttempt::<u32>::Contended
+            },
+        );
+        assert_eq!(res_no_wait, None);
+        assert_eq!(calls, 1, "非移交模式遇到锁占用应立即退出");
+
+        let mut handoff_calls = 0usize;
+        let res_handoff = retry_acquire_mutex(
+            true,
+            Duration::from_millis(200),
+            Duration::from_millis(5),
+            || {
+                handoff_calls += 1;
+                if handoff_calls < 4 {
+                    MutexAttempt::Contended
+                } else {
+                    MutexAttempt::Acquired(42u32)
+                }
+            },
+        );
+        assert_eq!(res_handoff, Some(42));
+        assert_eq!(handoff_calls, 4);
     }
 }

@@ -38,11 +38,13 @@ pub const HOTKEY_TOGGLE_ID: i32 = 1;
 // 托盘菜单命令 ID
 pub const CMD_TOGGLE_ENABLED: u16 = 2001;
 pub const CMD_OPEN_SETTINGS: u16 = 2002;
+pub const CMD_OPEN_ENV_CHECK: u16 = 2003;
 pub const CMD_TIER_HIGH: u16 = 2020;
 pub const CMD_TIER_BALANCED: u16 = 2021;
 pub const CMD_TIER_ECO: u16 = 2022;
 pub const CMD_OPEN_CONFIG: u16 = 2030;
 pub const CMD_RELOAD_CONFIG: u16 = 2031;
+pub const CMD_SYNC_UI_STATE: u16 = 2032;
 pub const CMD_TOGGLE_AUTOSTART: u16 = 2040;
 pub const CMD_EXIT: u16 = 2099;
 
@@ -131,6 +133,12 @@ impl TrayManager {
             MF_STRING,
             CMD_OPEN_SETTINGS as usize,
             w!("参数设置…"),
+        )?;
+        append_item(
+            menu.0,
+            MF_STRING,
+            CMD_OPEN_ENV_CHECK as usize,
+            w!("环境自检与修复…"),
         )?;
 
         append_separator(menu.0)?;

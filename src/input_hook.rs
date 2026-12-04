@@ -5,7 +5,7 @@
 //! - 绝不在内存中持久化、打印或上报任何用户敲击的字符。
 //! - 检测到退格、删除、导航键或组合快捷键时立即推送 `KeyPayload::Cancel`，瞬间撤回遮罩防残留。
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -56,6 +56,18 @@ struct HookSharedState {
 }
 
 static HOOK_STATE: OnceLock<HookSharedState> = OnceLock::new();
+static HOOK_PHYSICAL_KEY_COUNT: AtomicU64 = AtomicU64::new(0);
+static HOOK_INJECTED_KEY_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// 返回本次运行期间低级键盘钩子捕获到的物理按键按下次数（不记录任何键码或字符）。
+pub fn physical_key_event_count() -> u64 {
+    HOOK_PHYSICAL_KEY_COUNT.load(Ordering::Relaxed)
+}
+
+/// 返回本次运行期间捕获到的软件注入按键次数（例如远程桌面或虚拟键盘事件）。
+pub fn injected_key_event_count() -> u64 {
+    HOOK_INJECTED_KEY_COUNT.load(Ordering::Relaxed)
+}
 
 /// 输入监听线程句柄，负责在退出时发送 `WM_QUIT` 并等待钩子卸载完成。
 pub struct InputHookHandle {
@@ -162,12 +174,18 @@ unsafe extern "system" fn low_level_keyboard_proc(
         return unsafe { CallNextHookEx(None, n_code, w_param, l_param) };
     };
 
+    // SAFETY: 当 `n_code >= 0` (`HC_ACTION`) 时，`l_param` 指向系统保证有效的 `KBDLLHOOKSTRUCT`。
+    let kb = unsafe { &*(l_param.0 as *const KBDLLHOOKSTRUCT) };
+    if (kb.flags.0 & LLKHF_INJECTED.0) != 0 {
+        HOOK_INJECTED_KEY_COUNT.fetch_add(1, Ordering::Relaxed);
+    } else {
+        HOOK_PHYSICAL_KEY_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+
     if !state.enabled.load(Ordering::Relaxed) {
         return unsafe { CallNextHookEx(None, n_code, w_param, l_param) };
     }
 
-    // SAFETY: 当 `n_code >= 0` (`HC_ACTION`) 时，`l_param` 指向系统保证有效的 `KBDLLHOOKSTRUCT`。
-    let kb = unsafe { &*(l_param.0 as *const KBDLLHOOKSTRUCT) };
     let vk = kb.vkCode;
 
     // 忽略纯修饰键与纯功能键本身按下（不发出 Cancel 也不触发动效）

@@ -65,6 +65,25 @@ const STALE_KEY_EVENT_MS: u64 = 90;
 const TAIL_WINDOW_CHARS: usize = 40;
 const MAX_BULK_INSERT_CHARS: usize = 12;
 
+static LOCATOR_COM_READY: AtomicBool = AtomicBool::new(false);
+static LOCATOR_UIA_READY: AtomicBool = AtomicBool::new(false);
+static LOCATOR_INIT_FINISHED: AtomicBool = AtomicBool::new(false);
+
+/// 定位后台线程是否已完成初始化探测。
+pub fn is_locator_init_finished() -> bool {
+    LOCATOR_INIT_FINISHED.load(Ordering::Acquire)
+}
+
+/// 定位后台线程的 MTA COM 是否初始化成功。
+pub fn is_com_ready() -> bool {
+    LOCATOR_COM_READY.load(Ordering::Acquire)
+}
+
+/// 定位后台线程的 UI Automation (`CUIAutomation`) 实例是否创建成功。
+pub fn is_uia_ready() -> bool {
+    LOCATOR_UIA_READY.load(Ordering::Acquire)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ImeMode {
     None,
@@ -147,6 +166,7 @@ impl CaretLocatorHandle {
     ) -> Result<Self, String> {
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_clone = Arc::clone(&shutdown);
+        LOCATOR_INIT_FINISHED.store(false, Ordering::Release);
         let join_handle = thread::Builder::new()
             .name("letterdance-caret-locator".to_string())
             .spawn(move || {
@@ -199,13 +219,23 @@ fn locator_thread_loop(
 ) {
     // UIA 客户端必须运行在 MTA（多线程套间）中。
     let _com_guard = match ComGuard::init_mta() {
-        Ok(g) => g,
-        Err(_) => return,
+        Ok(g) => {
+            LOCATOR_COM_READY.store(true, Ordering::Release);
+            g
+        }
+        Err(_) => {
+            LOCATOR_COM_READY.store(false, Ordering::Release);
+            LOCATOR_UIA_READY.store(false, Ordering::Release);
+            LOCATOR_INIT_FINISHED.store(true, Ordering::Release);
+            return;
+        }
     };
 
     // SAFETY: 当前线程已初始化 MTA COM，`CUIAutomation` 为标准 UIA 工厂单例。
     let uia: Option<IUIAutomation> =
         unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok();
+    LOCATOR_UIA_READY.store(uia.is_some(), Ordering::Release);
+    LOCATOR_INIT_FINISHED.store(true, Ordering::Release);
 
     // SAFETY: `GetCurrentProcessId` 无前置条件。
     let self_pid = unsafe { GetCurrentProcessId() };
@@ -571,6 +601,40 @@ pub(crate) fn is_rect_before_barrier(rect: ScreenRect, barrier: CaretRect) -> bo
     same_line && (rect.right <= barrier_x || center_x < barrier_x)
 }
 
+/// 计算策略 A 的二维旧字拦截屏障：
+/// 当用户按 `Shift` 切换中英文使行内拼音分词撇号（`ni'hao -> nihao`）被移除时，
+/// 整行右侧坐标会向左收缩数像素，此时新输入的英文字母可能恰好落在旧 `prev_caret_opt` 左侧边缘，
+/// 必须解除过期旧光标屏障，避免首几个英文字母被误判为旧字拦截并阻塞重试。
+pub(crate) fn compute_active_uia_barrier(
+    is_whole_empty_commit: bool,
+    is_ime_commit: bool,
+    prev_tail: &[char],
+    curr_tail: &[char],
+    curr_caret: Option<CaretRect>,
+    existing_anchor: Option<CaretRect>,
+    prev_caret_opt: Option<CaretRect>,
+) -> Option<CaretRect> {
+    if is_whole_empty_commit {
+        return None;
+    }
+    if !is_ime_commit {
+        let prev_apos = prev_tail.iter().filter(|&&c| c == '\'').count();
+        let curr_apos = curr_tail.iter().filter(|&&c| c == '\'').count();
+        if prev_apos > curr_apos {
+            return None;
+        }
+    }
+    let raw_barrier = if is_ime_commit {
+        existing_anchor.or(prev_caret_opt)
+    } else {
+        prev_caret_opt
+    };
+    match (curr_caret, raw_barrier) {
+        (Some(c), Some(b)) if is_caret_strictly_before(c, b) => None,
+        _ => raw_barrier,
+    }
+}
+
 /// 对账策略 A 发射后的光标位置，防止 Chromium MSAA `curr_caret` 滞后 1 帧导致下个词锚点倒退进已写汉字。
 pub(crate) fn reconcile_post_emit_caret(
     curr_caret: Option<CaretRect>,
@@ -749,6 +813,21 @@ fn capture_preedit_baseline_for_session(
     session: &mut Option<FocusSession>,
 ) -> Option<PreeditBaseline> {
     let fg_raw = fg_hwnd.0 as isize;
+    let mut gui_info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: 读取前景线程 GUI 光标信息，并检查当前 IME 是否已通过 Shift 切换为英文模式。
+    let has_gui = unsafe { GetGUIThreadInfo(fg_tid, &mut gui_info) }.is_ok();
+    if detect_ime_mode(fg_hwnd, fg_tid, has_gui.then_some(&gui_info)) == ImeMode::CjkEnglish {
+        if let Some(s) = session.as_mut().filter(|s| s.hwnd == fg_raw) {
+            s.composition_anchor_caret = None;
+            s.preedit_visual_right = None;
+            s.last_preedit_strip = None;
+        }
+        return None;
+    }
+
     let s = session.as_mut().filter(|s| s.hwnd == fg_raw)?;
 
     // 1. 若已经在拼写当前词（第 2~N 个拼音字母），直接复用 1D 行带与上一帧缓存，零竞态
@@ -782,12 +861,6 @@ fn capture_preedit_baseline_for_session(
         live_elem_holder.as_ref()
     };
 
-    let mut gui_info = GUITHREADINFO {
-        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: 读取前景线程 GUI 光标信息。
-    let has_gui = unsafe { GetGUIThreadInfo(fg_tid, &mut gui_info) }.is_ok();
     if check_is_password_field(elem_ref, fg_hwnd, has_gui.then_some(&gui_info)) {
         return None;
     }
@@ -938,6 +1011,8 @@ fn try_build_overlay_command(
         detect_ime_mode(fg_hwnd, ev.fg_tid, has_gui.then_some(&gui_info))
     };
     let is_cjk_possible = matches!(ime_mode, ImeMode::CjkNative | ImeMode::CjkUnknown);
+    // 若用户已按 Shift 切到英文输入模式，之前遗留的拼音组词锚点已失效，绝不能跨模式残留。
+    let existing_anchor = existing_anchor.filter(|_| is_cjk_possible);
     let single_key_budget = fallback_chars.len().clamp(1, MAX_CONCURRENT_GLYPHS);
     let is_digit_commit = (ime_mode == ImeMode::CjkNative
         || (ime_mode == ImeMode::CjkUnknown && existing_anchor.is_some()))
@@ -1091,11 +1166,6 @@ fn try_build_overlay_command(
                     }
 
                     if let Some(ref caret_range) = caret_range_opt {
-                        let raw_barrier = if is_ime_commit {
-                            existing_anchor.or(prev_caret_opt)
-                        } else {
-                            prev_caret_opt
-                        };
                         let is_whole_empty_commit = is_ime_commit
                             && (known_empty_for_diff(
                                 prev_known_empty,
@@ -1106,14 +1176,15 @@ fn try_build_overlay_command(
                             ) || allow_disjoint_commit)
                             && non_ws.first().map(|&(idx, _)| idx == 0).unwrap_or(false)
                             && curr_tail.len() <= MAX_IME_COMMIT_GLYPHS;
-                        let active_barrier = if is_whole_empty_commit {
-                            None
-                        } else {
-                            match (curr_caret, raw_barrier) {
-                                (Some(c), Some(b)) if is_caret_strictly_before(c, b) => None,
-                                _ => raw_barrier,
-                            }
-                        };
+                        let active_barrier = compute_active_uia_barrier(
+                            is_whole_empty_commit,
+                            is_ime_commit,
+                            prev_tail,
+                            &curr_tail,
+                            curr_caret,
+                            existing_anchor,
+                            prev_caret_opt,
+                        );
                         let (batch, had_blocked_stale_rects, spanned_multiple_lines) =
                             build_uia_diff_batch(
                                 caret_range,
@@ -2230,15 +2301,21 @@ pub(crate) fn diff_tail_chars_with_baseline(
     if curr_end == prefix {
         return Vec::new();
     }
-    // 回车直接上屏拼音字母时，输入法只是去掉分词撇号（ha'ha'ha -> hahaha），字母早已上浮过。
-    if prev[prefix..prev_end].contains(&'\'')
-        && prev[prefix..prev_end]
+    // 回车或 Shift 切换中英文直接上屏拼音字母时，输入法会去掉分词撇号（ni'hao -> nihao）：
+    // - 若仅去掉撇号无新增字符（Enter 上屏）：返回空（字母早已上浮过）；
+    // - 若按 Shift 上屏后紧接着敲入了新英文字母（ni'hao -> nihaod）：仅提取真正新增的后缀（'d'）。
+    if prev[prefix..prev_end].contains(&'\'') {
+        let stripped_prev: Vec<char> = prev[prefix..prev_end]
             .iter()
             .copied()
             .filter(|&c| c != '\'')
-            .eq(curr[prefix..curr_end].iter().copied())
-    {
-        return Vec::new();
+            .collect();
+        let curr_mid = &curr[prefix..curr_end];
+        if !stripped_prev.is_empty() && curr_mid.starts_with(&stripped_prev) {
+            let added_start = prefix + stripped_prev.len();
+            let clamp_start = added_start.max(curr_end.saturating_sub(max_stagger));
+            return (clamp_start..curr_end).collect();
+        }
     }
     let candidate_std: Option<Vec<usize>> = if curr_end > prefix {
         Some((prefix..curr_end).collect())
@@ -3525,6 +3602,46 @@ mod bug_proofs {
                 }
             }),
             Some(vec!['你', '好'])
+        );
+    }
+
+    /// BUG-26：微软拼音输入法组词中途按 `Shift` 切为英文时，输入法静默去掉分词撇号（`ni'hao -> nihao`）且不触发字符按键；
+    /// 随后敲入的首个英文字母（如窄字母 `i` 使 `curr = "nihaoi"`，右边缘落在原 `ni'hao` 光标 `x=200` 处）
+    /// 若未识别撇号收缩，不仅 Diff 会把已上浮过的 `"hao"` 混入，还会被旧 `prev_caret=200` 屏障误拦重试 4 轮丢字。
+    #[test]
+    fn bug26_shift_ime_switch_strips_apostrophes_without_blocking_first_english_letters() {
+        let prev: Vec<char> = "ni'hao".chars().collect();
+        let curr: Vec<char> = "nihaoi".chars().collect();
+        let inserted = diff_tail_chars(&prev, &curr, 3);
+        assert_eq!(inserted, vec![5], "Shift 去撇号后敲入 i 只应识别最后一个新字符 i");
+
+        let prev_caret = CaretRect {
+            x: 200.0,
+            y: 100.0,
+            line_height: 20.0,
+        };
+        // 去掉 4px 撇号再加 4px 窄字母 i 后，新光标仍恰好在 200.0（不满足 `curr.x < barrier.x - 2.0`）
+        let curr_caret = CaretRect {
+            x: 200.0,
+            y: 100.0,
+            line_height: 20.0,
+        };
+        let barrier = compute_active_uia_barrier(
+            false,
+            false,
+            &prev,
+            &curr,
+            Some(curr_caret),
+            Some(CaretRect {
+                x: 150.0,
+                y: 100.0,
+                line_height: 20.0,
+            }),
+            Some(prev_caret),
+        );
+        assert!(
+            barrier.is_none(),
+            "检测到分词撇号被 Shift 剥离使行内左缩时，必须解除旧光标屏障以免误杀首个英文字母"
         );
     }
 }

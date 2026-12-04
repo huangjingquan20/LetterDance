@@ -60,6 +60,7 @@ pub struct OverlayRenderer {
     bitmap_cache: HashMap<u64, ID2D1Bitmap>,
     surface: Option<LayeredSurface>,
     visible: bool,
+    display_affinity_ok: bool,
 }
 
 impl OverlayRenderer {
@@ -104,9 +105,8 @@ impl OverlayRenderer {
 
         // 从系统截屏管线排除浮层自身，与不传 CAPTUREBLT 的抓屏策略形成双保险。
         // SAFETY: `window.hwnd()` 为本进程拥有的顶层窗口。
-        unsafe {
-            let _ = SetWindowDisplayAffinity(window.hwnd(), WDA_EXCLUDEFROMCAPTURE);
-        }
+        let display_affinity_ok =
+            unsafe { SetWindowDisplayAffinity(window.hwnd(), WDA_EXCLUDEFROMCAPTURE) }.is_ok();
 
         // SAFETY: 创建单线程 Direct2D 工厂。
         let d2d_factory: ID2D1Factory =
@@ -128,7 +128,13 @@ impl OverlayRenderer {
             bitmap_cache: HashMap::new(),
             surface: None,
             visible: false,
+            display_affinity_ok,
         })
+    }
+
+    /// 浮层是否已成功启用 `WDA_EXCLUDEFROMCAPTURE`（需 Windows 10 2004+）。
+    pub fn is_capture_excluded(&self) -> bool {
+        self.display_affinity_ok
     }
 
     /// 渲染当前帧所有活跃粒子；若已无活跃粒子则立即隐藏浮层窗口并清理位图缓存。
