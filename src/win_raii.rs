@@ -15,8 +15,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT, SAFEARRAY};
 use windows::Win32::System::Ole::{
-    SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
-    SafeArrayUnaccessData,
+    SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElemsize,
+    SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData,
 };
 use windows::Win32::System::Registry::{RegCloseKey, HKEY};
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS};
@@ -405,7 +405,14 @@ impl OwnedSafeArray {
             return Ok(Vec::new());
         }
 
-        // SAFETY: `self.0` 非空，且 UIA `GetBoundingRectangles` 返回一维 `SAFEARRAY(VT_R8)`。
+        // SAFETY: `self.0` 非空；先检查维数和元素字节宽度，防止非 1D 或非 `f64` SAFEARRAY 触发越界读。
+        let dim = unsafe { SafeArrayGetDim(self.0) };
+        let elem_size = unsafe { SafeArrayGetElemsize(self.0) } as usize;
+        if dim != 1 || elem_size != std::mem::size_of::<f64>() {
+            return Ok(Vec::new());
+        }
+
+        // SAFETY: `self.0` 已验证为一维 `f64` 数组。
         let lbound = unsafe { SafeArrayGetLBound(self.0, 1)? };
         // SAFETY: 同上，查询第一维上界。
         let ubound = unsafe { SafeArrayGetUBound(self.0, 1)? };
@@ -413,10 +420,11 @@ impl OwnedSafeArray {
             return Ok(Vec::new());
         }
 
-        let count = (ubound - lbound + 1) as usize;
-        if count == 0 {
+        let count_i64 = (ubound as i64) - (lbound as i64) + 1;
+        if count_i64 <= 0 || count_i64 > 65_536 {
             return Ok(Vec::new());
         }
+        let count = count_i64 as usize;
 
         let _lock = SafeArrayLockGuard::lock(self.0)?;
         let data_ptr = _lock.data_ptr as *const f64;
@@ -476,4 +484,59 @@ pub fn current_module_instance() -> HINSTANCE {
     // SAFETY: 传 `None` 获取当前进程主模块句柄，属于只读查询。
     let hmodule = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
     HINSTANCE(hmodule.0)
+}
+
+// ===================== 缺陷复现测试（在原始代码 9bceaaa 上失败，修复后通过） =====================
+#[cfg(test)]
+mod bug_proofs {
+    use super::*;
+    use windows::Win32::System::Com::SAFEARRAYBOUND;
+
+    #[link(name = "oleaut32")]
+    extern "system" {
+        fn SafeArrayCreate(
+            vt: u16,
+            cdims: u32,
+            rgsabound: *const SAFEARRAYBOUND,
+        ) -> *mut SAFEARRAY;
+        fn SafeArrayCreateVector(vt: u16, llbound: i32, celements: u32) -> *mut SAFEARRAY;
+        fn SafeArrayPutElement(
+            psa: *mut SAFEARRAY,
+            rgindices: *const i32,
+            pv: *const c_void,
+        ) -> i32;
+    }
+
+    const VT_I4_U16: u16 = 3;
+    const VT_R8_U16: u16 = 5;
+
+    /// BUG-20：`OwnedSafeArray::read_f64_vec` 未校验维数和单元素字节大小，
+    /// 遇到 2D 数组或 `VT_I4` 整数数组时会将其强转为 `*const f64` 越界读取垃圾坐标。
+    #[test]
+    fn bug20_safearray_rejects_non_f64_and_multidim_arrays() {
+        // 1. 2D VT_R8 数组（dim == 2）：绝不能按 1D 读取
+        let bounds = [
+            SAFEARRAYBOUND { cElements: 2, lLbound: 0 },
+            SAFEARRAYBOUND { cElements: 2, lLbound: 0 },
+        ];
+        let sa_2d = OwnedSafeArray::from_raw(unsafe {
+            SafeArrayCreate(VT_R8_U16, 2, bounds.as_ptr())
+        });
+        assert_eq!(sa_2d.read_f64_vec().unwrap(), Vec::<f64>::new());
+
+        // 2. 1D VT_I4 数组（1 个 4 字节整数）：旧代码会按 8 字节 f64 越界读出 1 个元素
+        let sa_i4 = OwnedSafeArray::from_raw(unsafe { SafeArrayCreateVector(VT_I4_U16, 0, 1) });
+        assert_eq!(sa_i4.read_f64_vec().unwrap(), Vec::<f64>::new());
+
+        // 3. 合法 1D VT_R8 数组 [10.0, 20.0, 30.0, 40.0] 必须完整正确读回
+        let sa_f64 = OwnedSafeArray::from_raw(unsafe { SafeArrayCreateVector(VT_R8_U16, 0, 4) });
+        for (i, val) in [10.0f64, 20.0, 30.0, 40.0].iter().enumerate() {
+            let idx = i as i32;
+            let hr = unsafe {
+                SafeArrayPutElement(sa_f64.0, &idx, val as *const f64 as *const c_void)
+            };
+            assert_eq!(hr, 0);
+        }
+        assert_eq!(sa_f64.read_f64_vec().unwrap(), vec![10.0, 20.0, 30.0, 40.0]);
+    }
 }

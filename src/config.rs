@@ -3,7 +3,7 @@
 //! 绝不联网、绝不上传任何用户数据；配置仅保存在本地 `config.toml`。
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use windows::core::{w, PCWSTR};
@@ -211,20 +211,30 @@ impl Config {
 
     /// 夹紧关键数值范围，确保外部手动编辑不会造成异常。
     pub fn sanitize(&mut self) {
+        // `f32::NAN.clamp(..)` 仍返回 NaN，`inf`/`-inf` 会变为上下界极值，必须仅对有限值夹紧。
+        fn bounded(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+            if value.is_finite() {
+                value.clamp(min, max)
+            } else {
+                fallback
+            }
+        }
+        let defaults = Config::default();
         self.duration_ms = self.duration_ms.clamp(100, 600);
-        self.float_distance = self.float_distance.clamp(0.0, 24.0);
-        self.jitter_amplitude = self.jitter_amplitude.clamp(0.0, 10.0);
-        self.jitter_rotation_deg = self.jitter_rotation_deg.clamp(0.0, 15.0);
+        self.float_distance = bounded(self.float_distance, 0.0, 24.0, defaults.float_distance);
+        self.jitter_amplitude = bounded(self.jitter_amplitude, 0.0, 10.0, defaults.jitter_amplitude);
+        self.jitter_rotation_deg =
+            bounded(self.jitter_rotation_deg, 0.0, 15.0, defaults.jitter_rotation_deg);
         self.stagger_ms = self.stagger_ms.clamp(0, 80);
-        self.font_size = self.font_size.clamp(10.0, 48.0);
-        self.opacity = self.opacity.clamp(0.1, 1.0);
+        self.font_size = bounded(self.font_size, 10.0, 48.0, defaults.font_size);
+        self.opacity = bounded(self.opacity, 0.1, 1.0, defaults.opacity);
         if self.font_family.trim().is_empty() {
             self.font_family = "Segoe UI".to_string();
         }
     }
 
     /// 将当前配置写回 `config.toml`。
-    pub fn save_to(&self, path: &PathBuf) -> std::io::Result<()> {
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
@@ -255,7 +265,8 @@ impl Config {
 /// 解析 `#RRGGBB` 或 `RRGGBB` 为 sRGB 归一化浮点颜色。
 pub fn parse_hex_rgb(raw: &str) -> Option<(f32, f32, f32)> {
     let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
-    if hex.len() != 6 {
+    // 必须先确认全部为 ASCII 十六进制：否则多字节字符会让下方字节切片 panic，`+` 号也会被 `from_str_radix` 接受。
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -378,5 +389,63 @@ ime_show_pinyin = false
         let bom_toml = "\u{FEFF}config_version = 5\nduration_ms = 360\n";
         let parsed: Config = toml::from_str(bom_toml.trim_start_matches('\u{FEFF}')).unwrap();
         assert_eq!(parsed.duration_ms, 360);
+    }
+}
+
+// ===================== 缺陷复现测试（在原始代码 9bceaaa 上失败，修复后通过） =====================
+#[cfg(test)]
+mod bug_proofs {
+    use super::*;
+
+    /// BUG-01：颜色值里有多字节字符且恰好凑满 6 字节时，`&hex[0..2]` 跨字符边界直接 panic。
+    #[test]
+    fn bug01_multibyte_color_must_not_panic() {
+        assert!(parse_hex_rgb("#a你bb").is_none());
+        let cfg = Config {
+            primary_color: "#a你bb".into(),
+            ..Config::default()
+        };
+        assert_eq!(cfg.parse_primary_color(), Config::default().parse_primary_color());
+    }
+
+    /// BUG-02：带 `+` 号的非法颜色被 `from_str_radix` 当成合法十六进制。
+    #[test]
+    fn bug02_plus_sign_color_is_rejected() {
+        assert!(parse_hex_rgb("+1ff00").is_none());
+        assert!(parse_hex_rgb("#+10000").is_none());
+    }
+
+    /// BUG-03：配置写 `nan` 后 `sanitize` 仍保留 NaN（`NaN.clamp()` 还是 NaN）。
+    #[test]
+    fn bug03_nan_values_fall_back_to_defaults() {
+        let mut cfg: Config = toml::from_str(
+            "config_version = 5\nopacity = nan\nfloat_distance = nan\nfont_size = nan\njitter_amplitude = nan\njitter_rotation_deg = nan",
+        )
+        .unwrap();
+        cfg.sanitize();
+        let d = Config::default();
+        assert_eq!(
+            [cfg.opacity, cfg.float_distance, cfg.font_size, cfg.jitter_amplitude, cfg.jitter_rotation_deg],
+            [d.opacity, d.float_distance, d.font_size, d.jitter_amplitude, d.jitter_rotation_deg]
+        );
+    }
+
+    /// BUG-25：配置写 `inf`/`-inf` 时仅检查 `is_nan` 会放行无穷大去夹紧成满额 10px 剧烈抖动或 0 上浮。
+    #[test]
+    fn bug25_inf_settings_fall_back_to_defaults() {
+        let mut cfg: Config = toml::from_str(
+            "config_version = 5\njitter_amplitude = inf\njitter_rotation_deg = inf\nfloat_distance = -inf\nfont_size = inf\nopacity = -inf",
+        )
+        .unwrap();
+        cfg.sanitize();
+        let d = Config::default();
+        assert_eq!(
+            [cfg.opacity, cfg.float_distance, cfg.font_size, cfg.jitter_amplitude, cfg.jitter_rotation_deg],
+            [d.opacity, d.float_distance, d.font_size, d.jitter_amplitude, d.jitter_rotation_deg]
+        );
+
+        let mut finite: Config = toml::from_str("config_version = 5\nfloat_distance = 99.0").unwrap();
+        finite.sanitize();
+        assert_eq!(finite.float_distance, 24.0);
     }
 }

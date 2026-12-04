@@ -377,8 +377,12 @@ fn dispatch_menu_command(rc: &Rc<RefCell<AppContext>>, cmd_id: u16) -> bool {
         CMD_TIER_BALANCED => rc.borrow_mut().set_tier(PerformanceTier::Balanced),
         CMD_TIER_ECO => rc.borrow_mut().set_tier(PerformanceTier::Eco),
         CMD_OPEN_CONFIG => {
-            let path = rc.borrow().config_path.clone();
-            open_config_file(&path);
+            let (path, cfg) = {
+                let state = rc.borrow();
+                let cfg = state.config.read().expect("config lock poisoned").clone();
+                (state.config_path.clone(), cfg)
+            };
+            open_config_file(&path, &cfg);
         }
         CMD_RELOAD_CONFIG => rc.borrow_mut().reload_config(),
         CMD_TOGGLE_AUTOSTART => {

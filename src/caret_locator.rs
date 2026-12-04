@@ -211,12 +211,13 @@ fn locator_thread_loop(
     let self_pid = unsafe { GetCurrentProcessId() };
     let mut proc_cache: Option<ProcessCheckCache> = None;
     let mut session: Option<FocusSession> = None;
+    let mut pending: Option<KeyInputEvent> = None;
 
-    while let Ok(first_ev) = key_rx.recv() {
+    while let Some(first_ev) = pending.take().or_else(|| key_rx.recv().ok()) {
         if shutdown.load(Ordering::Acquire) || first_ev.payload == KeyPayload::Shutdown {
             break;
         }
-        if first_ev.timestamp.elapsed() > Duration::from_millis(STALE_KEY_EVENT_MS) {
+        if is_stale_key_event(&first_ev) {
             continue;
         }
 
@@ -285,52 +286,26 @@ fn locator_thread_loop(
             None
         };
 
-        // 合并极短时间窗口内的连击并给目标应用 ~12ms 完成字形光栅化落盘
-        let mut last_ev = first_ev;
-        let mut fallback_chars: Vec<char> = Vec::new();
-        if let KeyPayload::Char(ch) = first_ev.payload {
-            fallback_chars.push(ch);
-        }
-
-        let mut cancelled = false;
-        let deadline = Instant::now() + Duration::from_millis(12);
-        loop {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                break;
+        // 合并极短时间窗口内同一窗口的连击并给目标应用 ~12ms 完成字形光栅化落盘；
+        // 切窗或 Space/Enter 之后紧跟的新字符留给下一轮独立处理。
+        let (last_ev, fallback_chars) = match collect_key_batch(first_ev, &key_rx, &shutdown) {
+            KeyBatch::Probe(last, chars) => (last, chars),
+            KeyBatch::ProbeAndDefer(last, chars, next) => {
+                pending = Some(next);
+                (last, chars)
             }
-            match key_rx.recv_timeout(rem) {
-                Ok(next_ev) => {
-                    if next_ev.payload == KeyPayload::Shutdown || shutdown.load(Ordering::Acquire) {
-                        return;
-                    }
-                    if next_ev.fg_hwnd != first_ev.fg_hwnd {
-                        last_ev = next_ev;
-                        break;
-                    }
-                    if next_ev.payload == KeyPayload::Cancel {
-                        cancelled = true;
-                        break;
-                    }
-                    if let KeyPayload::Char(ch) = next_ev.payload {
-                        if fallback_chars.len() >= MAX_CONCURRENT_GLYPHS {
-                            fallback_chars.remove(0);
-                        }
-                        fallback_chars.push(ch);
-                    }
-                    last_ev = next_ev;
-                }
-                Err(RecvTimeoutError::Timeout) => break,
-                Err(RecvTimeoutError::Disconnected) => return,
+            KeyBatch::Cancel => {
+                send_cmd(&cmd_tx, OverlayCommand::CancelAll, wake_hwnd_raw, wake_msg);
+                thread::sleep(Duration::from_millis(14));
+                refresh_session_baseline(uia.as_ref(), fg_hwnd, first_ev.fg_tid, &mut session);
+                continue;
             }
-        }
-
-        if cancelled {
-            send_cmd(&cmd_tx, OverlayCommand::CancelAll, wake_hwnd_raw, wake_msg);
-            thread::sleep(Duration::from_millis(14));
-            refresh_session_baseline(uia.as_ref(), fg_hwnd, last_ev.fg_tid, &mut session);
-            continue;
-        }
+            KeyBatch::SwitchWindow(next) => {
+                pending = Some(next);
+                continue;
+            }
+            KeyBatch::Shutdown => return,
+        };
 
         // 最多探测 4 轮（第 0 轮 12ms；若微软拼音 TSF 或 Chromium 异步渲染尚未就绪，再等 16ms、22ms、28ms）
         let mut emitted = false;
@@ -381,6 +356,73 @@ fn locator_thread_loop(
             refresh_session_baseline(uia.as_ref(), fg_hwnd, last_ev.fg_tid, &mut session);
         }
     }
+}
+
+/// 过期按键直接丢弃以免动画滞后；但 `Cancel` 绝不能丢，否则已删除字符的上浮残影不会被撤销。
+fn is_stale_key_event(ev: &KeyInputEvent) -> bool {
+    ev.payload != KeyPayload::Cancel
+        && ev.timestamp.elapsed() > Duration::from_millis(STALE_KEY_EVENT_MS)
+}
+
+#[derive(Debug)]
+enum KeyBatch {
+    /// 同一窗口的一批按键：最后一个事件 + 兜底字符。
+    Probe(KeyInputEvent, Vec<char>),
+    /// Space/Enter 后紧跟新字符：先按 Space/Enter 探测整词提交，新字符留到下一轮。
+    ProbeAndDefer(KeyInputEvent, Vec<char>, KeyInputEvent),
+    Cancel,
+    /// 前台已切到另一窗口：丢弃旧窗口探测，新窗口首键重新走过滤和基线初始化。
+    SwitchWindow(KeyInputEvent),
+    Shutdown,
+}
+
+fn collect_key_batch(
+    first_ev: KeyInputEvent,
+    key_rx: &Receiver<KeyInputEvent>,
+    shutdown: &AtomicBool,
+) -> KeyBatch {
+    let mut last_ev = first_ev;
+    let mut fallback_chars: Vec<char> = Vec::new();
+    if let KeyPayload::Char(ch) = first_ev.payload {
+        fallback_chars.push(ch);
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(12);
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        match key_rx.recv_timeout(rem) {
+            Ok(next_ev) => {
+                if next_ev.payload == KeyPayload::Shutdown || shutdown.load(Ordering::Acquire) {
+                    return KeyBatch::Shutdown;
+                }
+                if next_ev.fg_hwnd != first_ev.fg_hwnd {
+                    return KeyBatch::SwitchWindow(next_ev);
+                }
+                if next_ev.payload == KeyPayload::Cancel {
+                    return KeyBatch::Cancel;
+                }
+                if last_ev.payload == KeyPayload::SpaceOrCommit
+                    && matches!(next_ev.payload, KeyPayload::Char(_))
+                {
+                    return KeyBatch::ProbeAndDefer(last_ev, fallback_chars, next_ev);
+                }
+                if let KeyPayload::Char(ch) = next_ev.payload {
+                    if fallback_chars.len() >= MAX_CONCURRENT_GLYPHS {
+                        fallback_chars.remove(0);
+                    }
+                    fallback_chars.push(ch);
+                }
+                last_ev = next_ev;
+            }
+            Err(RecvTimeoutError::Timeout) => break,
+            Err(RecvTimeoutError::Disconnected) => return KeyBatch::Shutdown,
+        }
+    }
+
+    KeyBatch::Probe(last_ev, fallback_chars)
 }
 
 fn send_cmd(cmd_tx: &Sender<OverlayCommand>, cmd: OverlayCommand, wake_hwnd_raw: isize, wake_msg: u32) {
@@ -611,7 +653,9 @@ fn is_cjk_keyboard_layout(fg_tid: u32) -> bool {
 fn compute_preedit_strip_rects(anchor_c: CaretRect) -> (ScreenRect, ScreenRect) {
     let inner_left_abs = (anchor_c.x.floor() as i32) - 1;
     let inner_top_abs = (anchor_c.y - 2.0).floor() as i32;
-    let inner_right_abs = inner_left_abs + 300;
+    // 拼音串宽度随 DPI（行高）放大：固定 300px 在 150%/200% 缩放下装不下 20 多个拼音字母。
+    let strip_w = ((anchor_c.line_height * 15.0).round() as i32).clamp(300, 1800);
+    let inner_right_abs = inner_left_abs + strip_w;
     let inner_bottom_abs = (anchor_c.y + anchor_c.line_height + 2.0).ceil() as i32;
     let pad = 3i32;
     let grab_rect = ScreenRect {
@@ -930,12 +974,14 @@ fn try_build_overlay_command(
                         .unwrap_or(false)
                     && (prev_caret_opt.is_none() || caret_advanced || existing_anchor.is_some());
 
-                let inserted_indices = diff_tail_chars_with_baseline(
+                let inserted_indices = observed_insertions(
                     prev_tail,
                     &curr_tail,
                     prev_known_empty,
                     allow_disjoint_commit,
-                    MAX_BULK_INSERT_CHARS + 1,
+                    is_multi_commit,
+                    existing_anchor.is_some(),
+                    single_key_budget,
                 );
 
                 if !inserted_indices.is_empty() {
@@ -1051,7 +1097,13 @@ fn try_build_overlay_command(
                             prev_caret_opt
                         };
                         let is_whole_empty_commit = is_ime_commit
-                            && (prev_known_empty || allow_disjoint_commit)
+                            && (known_empty_for_diff(
+                                prev_known_empty,
+                                is_multi_commit,
+                                existing_anchor.is_some(),
+                                curr_tail.len(),
+                                single_key_budget,
+                            ) || allow_disjoint_commit)
                             && non_ws.first().map(|&(idx, _)| idx == 0).unwrap_or(false)
                             && curr_tail.len() <= MAX_IME_COMMIT_GLYPHS;
                         let active_barrier = if is_whole_empty_commit {
@@ -1754,35 +1806,65 @@ fn read_uia_caret_and_tail(
     max_chars: usize,
 ) -> Option<(Option<IUIAutomationTextRange>, Vec<char>)> {
     if let Some(caret_range) = obtain_uia_caret_range(uia, elem) {
-        for &step in &[max_chars as i32, 16, 4] {
+        let resolved = resolve_tail_from_steps(&[max_chars as i32, 16, 4], |step| {
             // SAFETY: 克隆零长度范围并将其起点向前回退 `step` 字符。
-            if let Ok(cloned) = unsafe { caret_range.Clone() } {
-                // SAFETY: 移动起点向前回退。
-                let moved = unsafe {
-                    cloned.MoveEndpointByUnit(
-                        TextPatternRangeEndpoint_Start,
-                        TextUnit_Character,
-                        -step,
-                    )
-                }
-                .unwrap_or(0);
-                if moved != 0 {
-                    // SAFETY: 读取最多 `max_chars * 2` UTF-16 长度的文本；返回 `BSTR` 离开作用域自动释放。
-                    if let Ok(bstr) = unsafe { cloned.GetText((max_chars * 2) as i32) } {
-                        let text = bstr.to_string();
-                        if !text.is_empty() {
-                            return Some((Some(caret_range), text.chars().collect()));
-                        }
-                    }
+            let Ok(cloned) = (unsafe { caret_range.Clone() }) else {
+                return TailStepProbe::Failed;
+            };
+            // SAFETY: 移动起点向前回退；区分 COM 错误、确实在文档开头 (`moved == 0`) 与已移动。
+            let Ok(moved) = (unsafe {
+                cloned.MoveEndpointByUnit(
+                    TextPatternRangeEndpoint_Start,
+                    TextUnit_Character,
+                    -step,
+                )
+            }) else {
+                return TailStepProbe::Failed;
+            };
+            if moved == 0 {
+                return TailStepProbe::AtStart;
+            }
+            // SAFETY: 读取最多 `max_chars * 2` UTF-16 长度的文本；返回 `BSTR` 离开作用域自动释放。
+            if let Ok(bstr) = unsafe { cloned.GetText((max_chars * 2) as i32) } {
+                let text = bstr.to_string();
+                if !text.is_empty() {
+                    return TailStepProbe::Text(text.chars().collect());
                 }
             }
-        }
-        // `caret_range` 存在但文本尚为空（刚清空或新打开空输入框）：直接返回空切片，绝不混用 ValuePattern
-        return Some((Some(caret_range), Vec::new()));
+            TailStepProbe::MovedNoText
+        });
+        // 仅当确认位于空输入框开头 (`AtStart` 且从未移动到前文) 时建立空基线；
+        // COM 临时失败或 `GetText` 失败返回 None，避免将非空输入框误当成空框。
+        return resolved.map(|chars| (Some(caret_range), chars));
     }
 
     // 针对仅支持 ValuePattern 而不暴露 TextPattern2 的单行 Web/Omnibox 输入框
     read_uia_value_tail(elem, max_chars).map(|chars| (None, chars))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TailStepProbe {
+    AtStart,
+    Text(Vec<char>),
+    MovedNoText,
+    Failed,
+}
+
+fn resolve_tail_from_steps<F>(steps: &[i32], mut probe: F) -> Option<Vec<char>>
+where
+    F: FnMut(i32) -> TailStepProbe,
+{
+    let mut at_start = false;
+    let mut moved_before_caret = false;
+    for &step in steps {
+        match probe(step) {
+            TailStepProbe::Text(chars) => return Some(chars),
+            TailStepProbe::AtStart => at_start = true,
+            TailStepProbe::MovedNoText => moved_before_caret = true,
+            TailStepProbe::Failed => {}
+        }
+    }
+    (at_start && !moved_before_caret).then_some(Vec::new())
 }
 
 fn read_uia_value_tail(elem: &IUIAutomationElement, max_chars: usize) -> Option<Vec<char>> {
@@ -2058,6 +2140,45 @@ pub fn diff_tail_chars(prev: &[char], curr: &[char], max_stagger: usize) -> Vec<
     diff_tail_chars_with_baseline(prev, curr, false, false, max_stagger)
 }
 
+/// 「上一次读到空文本」只有在本次确实可能一次插入多字时才可信：
+/// 同一窗口内切到已有内容的输入框后只敲一个普通键，绝不能把框内已有文字当成新增整段重放。
+fn known_empty_for_diff(
+    prev_known_empty: bool,
+    is_multi_commit: bool,
+    has_anchor: bool,
+    curr_len: usize,
+    single_key_budget: usize,
+) -> bool {
+    prev_known_empty && (is_multi_commit || has_anchor || curr_len <= single_key_budget)
+}
+
+/// 策略 A 的新增字符索引：保留完整尾部窗口（不截断到 13），
+/// 让调用方先过滤空白再判断是否超过 `MAX_BULK_INSERT_CHARS`。
+fn observed_insertions(
+    prev_tail: &[char],
+    curr_tail: &[char],
+    prev_known_empty: bool,
+    allow_disjoint_commit: bool,
+    is_multi_commit: bool,
+    has_anchor: bool,
+    single_key_budget: usize,
+) -> Vec<usize> {
+    let known_empty = known_empty_for_diff(
+        prev_known_empty,
+        is_multi_commit,
+        has_anchor,
+        curr_tail.len(),
+        single_key_budget,
+    );
+    diff_tail_chars_with_baseline(
+        prev_tail,
+        curr_tail,
+        known_empty,
+        allow_disjoint_commit,
+        curr_tail.len(),
+    )
+}
+
 /// 带已知基线语义的滑动窗口字符级 Diff：
 /// - `prev_known_empty`: 明确观测到前一状态为空输入框时，一次提交整词应完整返回全部新字符；
 /// - `allow_disjoint_commit`: 本次确为不超过词组上限的中文整词提交时，即使切换聊天或带占位符也可完整返回新词。
@@ -2091,11 +2212,33 @@ pub(crate) fn diff_tail_chars_with_baseline(
     while prefix < prev.len() && prefix < curr.len() && prev[prefix] == curr[prefix] {
         prefix += 1;
     }
+    // 纯尾删：没有任何新增字；继续做滑窗对齐会在重复文本里误选旧字。
+    if prefix == curr.len() {
+        return Vec::new();
+    }
+    // 纯尾部追加：新增字就是前缀之后的部分。
+    if prefix == prev.len() {
+        return (prefix.max(curr.len().saturating_sub(max_stagger))..curr.len()).collect();
+    }
     let mut prev_end = prev.len();
     let mut curr_end = curr.len();
     while prev_end > prefix && curr_end > prefix && prev[prev_end - 1] == curr[curr_end - 1] {
         prev_end -= 1;
         curr_end -= 1;
+    }
+    // 只删除了中段/开头字符（保留下来的都来自 prev），没有新增字。
+    if curr_end == prefix {
+        return Vec::new();
+    }
+    // 回车直接上屏拼音字母时，输入法只是去掉分词撇号（ha'ha'ha -> hahaha），字母早已上浮过。
+    if prev[prefix..prev_end].contains(&'\'')
+        && prev[prefix..prev_end]
+            .iter()
+            .copied()
+            .filter(|&c| c != '\'')
+            .eq(curr[prefix..curr_end].iter().copied())
+    {
+        return Vec::new();
     }
     let candidate_std: Option<Vec<usize>> = if curr_end > prefix {
         Some((prefix..curr_end).collect())
@@ -2446,11 +2589,11 @@ fn is_window_fullscreen(hwnd: HWND) -> bool {
         }
     }
 
-    // 带有标准标题栏（`WS_CAPTION`）或处于常规最大化状态的带可调边框桌面应用
-    // （如最大化 Edge / Chrome / VS Code）绝不能被误杀为全屏游戏。
+    // 带有完整标准标题栏（`WS_CAPTION == WS_BORDER | WS_DLGFRAME`）或常规最大化带可调边框桌面应用
+    // （如最大化 Edge / Chrome / VS Code）绝不能误杀为全屏游戏；仅带 `WS_BORDER` 的无边框全屏游戏仍判定为全屏。
     // SAFETY: 读取窗口样式与最大化标志属于无副作用的只读查询。
     let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
-    if (style & WS_CAPTION.0) != 0 {
+    if (style & WS_CAPTION.0) == WS_CAPTION.0 {
         return false;
     }
     // SAFETY: 检查常规最大化状态。
@@ -2480,6 +2623,17 @@ fn is_window_fullscreen(hwnd: HWND) -> bool {
         && win_rect.bottom >= mon.bottom
 }
 
+fn is_win32_edit_class(hwnd: HWND) -> bool {
+    let mut cls_buf = [0u16; 64];
+    // SAFETY: 查询控件窗口类名以确认 `0x0020` 样式位是否为 `ES_PASSWORD`。
+    let len = unsafe { GetClassNameW(hwnd, &mut cls_buf) };
+    if len <= 0 {
+        return false;
+    }
+    let lower = String::from_utf16_lossy(&cls_buf[..len as usize]).to_ascii_lowercase();
+    lower == "edit" || lower.contains("richedit") || lower.contains(".edit.") || lower == "tedit"
+}
+
 fn check_is_password_field(
     focused_elem: Option<&IUIAutomationElement>,
     fg_hwnd: HWND,
@@ -2499,8 +2653,8 @@ fn check_is_password_field(
         check_hwnds[1] = gi.hwndFocus;
     }
     for hwnd in check_hwnds {
-        if !hwnd.0.is_null() {
-            // SAFETY: 读取窗口样式检查 `ES_PASSWORD`。
+        if !hwnd.0.is_null() && is_win32_edit_class(hwnd) {
+            // SAFETY: 已确认属于 Edit/RichEdit 类后再检查 `ES_PASSWORD` (`0x0020`)，避免与 `CBS_OWNERDRAWVARIABLE` 等撞位。
             let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) };
             if (style & ES_PASSWORD_STYLE) != 0 {
                 return true;
@@ -2987,6 +3141,390 @@ mod tests {
                 MAX_BULK_INSERT_CHARS + 1
             ),
             vec![ds_curr.len() - 1]
+        );
+    }
+}
+
+// ===================== 缺陷复现测试（在原始代码 9bceaaa 上失败，修复后通过） =====================
+#[cfg(test)]
+mod bug_proofs {
+    use super::*;
+
+    fn chars(s: &str) -> Vec<char> {
+        s.chars().collect()
+    }
+
+    fn key(hwnd: isize, payload: KeyPayload) -> KeyInputEvent {
+        KeyInputEvent {
+            payload,
+            fg_hwnd: hwnd,
+            fg_tid: hwnd as u32,
+            is_vk_packet: false,
+            timestamp: Instant::now(),
+        }
+    }
+
+    /// BUG-07：文本里有重复片段时，单纯删字（无新增）被滑窗对齐误判成「新增了旧字」，旧字重新上浮。
+    #[test]
+    fn bug07_pure_deletion_in_repeated_text_inserts_nothing() {
+        for (before, after) in [
+            ("好好好好好好好", "好好好好好"),
+            ("你好你好啊", "你好你好"),
+            ("a你好你好", "你好你好"),
+        ] {
+            let got = diff_tail_chars(&chars(before), &chars(after), MAX_BULK_INSERT_CHARS + 1);
+            assert!(got.is_empty(), "{before} -> {after} 误判新增下标 {got:?}");
+        }
+    }
+
+    /// BUG-08：微软拼音组词时按回车直接上屏字母，输入法只是去掉分词撇号（ha'ha'ha -> hahaha），
+    /// 这些字母早已逐个上浮过，却被当成新输入再上浮一次。
+    #[test]
+    fn bug08_enter_committing_raw_pinyin_does_not_reanimate_letters() {
+        for (before, after) in [("ha'ha'ha", "hahaha"), ("ni'ni", "nini")] {
+            let curr = chars(after);
+            let idx = diff_tail_chars(&chars(before), &curr, MAX_BULK_INSERT_CHARS + 1);
+            let inserted: Vec<(usize, char)> = idx.into_iter().map(|i| (i, curr[i])).collect();
+            // 回车 = SpaceOrCommit = 多字提交
+            let kept = filter_trailing_inserted(&curr, inserted, true, true, 1, false);
+            assert!(kept.is_empty(), "{before} -> {after} 重复上浮 {kept:?}");
+        }
+    }
+
+    /// BUG-09：快速打字后马上退格，定位线程忙于上一次探测导致退格事件排队超过 90ms，
+    /// 退格的 Cancel 被当成过期事件丢弃 → 已删除字符的上浮残影不会被撤销、文本基线也不刷新。
+    #[test]
+    fn bug09_stale_backspace_cancel_is_not_dropped() {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetDesktopWindow};
+
+        // 任意一个属于其他进程、非黑名单的真实窗口（任务栏）
+        let target = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }
+            .ok()
+            .filter(|h| !h.0.is_null())
+            .unwrap_or_else(|| unsafe { GetDesktopWindow() });
+
+        let (key_tx, key_rx) = crossbeam_channel::bounded(16);
+        let (cmd_tx, cmd_rx) = crossbeam_channel::bounded(16);
+        let cfg = Config {
+            auto_disable_fullscreen: false,
+            ..Config::default()
+        };
+        let mut handle = CaretLocatorHandle::start(
+            key_tx.clone(),
+            key_rx,
+            cmd_tx,
+            Arc::new(RwLock::new(cfg)),
+            0,
+            0,
+        )
+        .unwrap();
+
+        let queued_at = Instant::now()
+            .checked_sub(Duration::from_millis(150))
+            .unwrap();
+        key_tx
+            .send(KeyInputEvent {
+                payload: KeyPayload::Cancel,
+                fg_hwnd: target.0 as isize,
+                fg_tid: 0,
+                is_vk_packet: false,
+                timestamp: queued_at,
+            })
+            .unwrap();
+        let got = cmd_rx.recv_timeout(Duration::from_millis(1500));
+        handle.stop();
+        assert!(
+            matches!(got, Ok(OverlayCommand::CancelAll)),
+            "排队 150ms 的退格没有撤销动画: {got:?}"
+        );
+    }
+
+    /// BUG-10：12ms 合并窗口内前台切到另一个窗口，新窗口的按键被并进旧窗口的探测批次：
+    /// 探测用旧窗口句柄配新窗口线程 ID，且新窗口首键跳过了黑名单/全屏检查与基线初始化。
+    #[test]
+    fn bug10_key_from_new_window_is_not_merged_into_old_window_batch() {
+        let shutdown = AtomicBool::new(false);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        tx.send(key(2, KeyPayload::Char('n'))).unwrap();
+        match collect_key_batch(key(1, KeyPayload::Char('a')), &rx, &shutdown) {
+            KeyBatch::SwitchWindow(next) => assert_eq!(next.fg_hwnd, 2),
+            other => panic!("新窗口按键被并入旧窗口批次: {other:?}"),
+        }
+    }
+
+    /// BUG-11：拼音选词按空格后 12ms 内紧接着打下一个字母，批次的最后事件被字母覆盖，
+    /// Space 上屏丢失 → 刚上屏的中文整词不再按整词同步上浮。
+    #[test]
+    fn bug11_space_commit_is_not_overwritten_by_next_letter() {
+        let shutdown = AtomicBool::new(false);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        tx.send(key(1, KeyPayload::SpaceOrCommit)).unwrap();
+        tx.send(key(1, KeyPayload::Char('w'))).unwrap();
+        match collect_key_batch(key(1, KeyPayload::Char('o')), &rx, &shutdown) {
+            KeyBatch::ProbeAndDefer(last, _, next) => {
+                assert_eq!(last.payload, KeyPayload::SpaceOrCommit);
+                assert_eq!(next.payload, KeyPayload::Char('w'));
+            }
+            other => panic!("Space 上屏被后续字母覆盖: {other:?}"),
+        }
+    }
+
+    /// BUG-12：带空格的大段插入（如回车接受代码补全/模板）先被截断到 13 个下标再过滤空白，
+    /// 可见字数永远到不了 12 的批量阈值 → 本该静默同步的批量插入被当成普通输入上浮。
+    #[test]
+    fn bug12_bulk_insert_with_spaces_reaches_bulk_threshold() {
+        let prev = chars("前");
+        let curr: Vec<char> = prev
+            .iter()
+            .copied()
+            .chain(vec!["字"; 13].join(" ").chars())
+            .collect();
+        let idx = observed_insertions(&prev, &curr, false, false, true, false, 1);
+        let visible = idx.iter().filter(|&&i| !curr[i].is_whitespace()).count();
+        assert!(
+            visible > MAX_BULK_INSERT_CHARS,
+            "13 个可见新字只统计到 {visible} 个"
+        );
+    }
+
+    /// BUG-13：同一窗口里从空输入框切到已有中文的输入框（微信切聊天、网页切输入框）后敲一个数字，
+    /// 「上次为空」的旧基线让框里已有的中文被当成整词新提交全部重新上浮。
+    #[test]
+    fn bug13_single_key_in_switched_box_does_not_replay_existing_text() {
+        let curr = chars("你好世界1");
+        let idx = observed_insertions(&[], &curr, true, false, false, false, 1);
+        let inserted: Vec<(usize, char)> = idx.into_iter().map(|i| (i, curr[i])).collect();
+        let kept = filter_trailing_inserted(&curr, inserted, true, false, 1, false);
+        assert_eq!(kept, vec![(4, '1')]);
+    }
+
+    /// BUG-14：微信行内拼音像素 Diff 的截图条带固定 300px 宽。200% 缩放下拼音字母约 14px，
+    /// 打到第 22 个字母左右就超出条带，之后的拼音字母全部不再上浮。
+    #[test]
+    fn bug14_long_pinyin_at_200_percent_dpi_stays_inside_preedit_strip() {
+        let anchor = CaretRect {
+            x: 500.0,
+            y: 300.0,
+            line_height: 40.0,
+        };
+        let (grab, inner) = compute_preedit_strip_rects(anchor);
+        let letters = "zhonghuarenmingongheguo".len() as i32; // 23 个字母
+        let needed_right = 500 + letters * 14;
+        let strip_right = grab.left + inner.right;
+        assert!(
+            strip_right >= needed_right,
+            "条带右边界 {strip_right} 盖不住第 {letters} 个拼音字母（需要 {needed_right}）"
+        );
+        // 1:1 缩放下行高 20px 时保持原来的 300px，不额外扩大抓屏面积
+        let (g1, i1) = compute_preedit_strip_rects(CaretRect {
+            x: 500.0,
+            y: 300.0,
+            line_height: 20.0,
+        });
+        assert_eq!(i1.right - i1.left, 300);
+        assert_eq!(g1.left + i1.left, 499);
+    }
+
+    /// BUG-15：`WS_CAPTION = WS_BORDER | WS_DLGFRAME`，`is_window_fullscreen` 用 `(style & WS_CAPTION) != 0`
+    /// 会把仅带 `WS_BORDER` 的无边框全屏游戏误判为有标题栏的非全屏窗口，导致无法自动禁用。
+    #[test]
+    fn bug15_borderless_fullscreen_with_ws_border_is_detected() {
+        use windows::core::w;
+        use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, RegisterClassExW, WNDCLASSEXW, WS_BORDER,
+            WS_OVERLAPPEDWINDOW, WS_POPUP,
+        };
+        use crate::win_raii::{current_module_instance, OwnedWindow};
+
+        unsafe extern "system" fn test_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        let hinst = current_module_instance();
+        let cls_name = w!("LetterDanceBug15FsTestClass");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(test_wnd_proc),
+            hInstance: hinst,
+            lpszClassName: cls_name,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = RegisterClassExW(&wc);
+        }
+
+        let hmon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        assert!(unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool());
+        let mon = mi.rcMonitor;
+        let mw = mon.right - mon.left;
+        let mh = mon.bottom - mon.top;
+
+        let borderless_game = OwnedWindow(
+            unsafe {
+                CreateWindowExW(
+                    Default::default(),
+                    cls_name,
+                    w!(""),
+                    WS_POPUP | WS_BORDER,
+                    mon.left,
+                    mon.top,
+                    mw,
+                    mh,
+                    None,
+                    None,
+                    hinst,
+                    None,
+                )
+            }
+            .unwrap(),
+        );
+        assert!(
+            is_window_fullscreen(borderless_game.hwnd()),
+            "仅带 WS_BORDER 的无边框全屏窗口应识别为全屏"
+        );
+
+        let captioned_app = OwnedWindow(
+            unsafe {
+                CreateWindowExW(
+                    Default::default(),
+                    cls_name,
+                    w!(""),
+                    WS_OVERLAPPEDWINDOW,
+                    mon.left,
+                    mon.top,
+                    mw,
+                    mh,
+                    None,
+                    None,
+                    hinst,
+                    None,
+                )
+            }
+            .unwrap(),
+        );
+        assert!(
+            !is_window_fullscreen(captioned_app.hwnd()),
+            "带完整标题栏 WS_CAPTION 的桌面窗口不应被误判为全屏游戏"
+        );
+    }
+
+    /// BUG-16：Win32 样式位 `0x0020` 按控件类复用（Edit 上是 ES_PASSWORD，ComboBox 上是 CBS_OWNERDRAWVARIABLE）。
+    /// 不区分控件类名直接检查 `style & 0x0020 != 0` 会把自绘下拉框等正常控件误判为密码框，直接吞掉或异常遮罩。
+    #[test]
+    fn bug16_non_edit_control_with_style_0x20_is_not_password_field() {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WINDOW_STYLE, WS_POPUP};
+        use crate::win_raii::{current_module_instance, OwnedWindow};
+
+        let hinst = current_module_instance();
+        let combo = OwnedWindow(
+            unsafe {
+                CreateWindowExW(
+                    Default::default(),
+                    w!("ComboBox"),
+                    w!(""),
+                    WS_POPUP | WINDOW_STYLE(0x0002 | 0x0020), // CBS_DROPDOWN | CBS_OWNERDRAWVARIABLE
+                    0,
+                    0,
+                    120,
+                    30,
+                    None,
+                    None,
+                    hinst,
+                    None,
+                )
+            }
+            .unwrap(),
+        );
+        assert!(
+            !check_is_password_field(None, combo.hwnd(), None),
+            "ComboBox (0x0020 = CBS_OWNERDRAWVARIABLE) 不应被误判为密码框"
+        );
+
+        let pwd_edit = OwnedWindow(
+            unsafe {
+                CreateWindowExW(
+                    Default::default(),
+                    w!("Edit"),
+                    w!(""),
+                    WS_POPUP | WINDOW_STYLE(0x0020), // ES_PASSWORD
+                    0,
+                    0,
+                    120,
+                    30,
+                    None,
+                    None,
+                    hinst,
+                    None,
+                )
+            }
+            .unwrap(),
+        );
+        assert!(check_is_password_field(None, pwd_edit.hwnd(), None));
+
+        let normal_edit = OwnedWindow(
+            unsafe {
+                CreateWindowExW(
+                    Default::default(),
+                    w!("Edit"),
+                    w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    120,
+                    30,
+                    None,
+                    None,
+                    hinst,
+                    None,
+                )
+            }
+            .unwrap(),
+        );
+        assert!(!check_is_password_field(None, normal_edit.hwnd(), None));
+    }
+
+    /// BUG-19：UIA `MoveEndpointByUnit` 或 `GetText` 临时失败时不应伪造空基线 `Some([])`，
+    /// 否则下次打字或选词会把原有文本框里的整段内容当作首次提交。
+    #[test]
+    fn bug19_uia_transient_failure_must_not_fabricate_empty_baseline() {
+        let steps = [40, 16, 4];
+        assert_eq!(
+            resolve_tail_from_steps(&steps, |_| TailStepProbe::Failed),
+            None,
+            "COM 全步长失败时绝不能建立空基线"
+        );
+        assert_eq!(
+            resolve_tail_from_steps(&steps, |_| TailStepProbe::MovedNoText),
+            None,
+            "明确回退了字符但 GetText 失败时绝不能建立空基线"
+        );
+        assert_eq!(
+            resolve_tail_from_steps(&steps, |_| TailStepProbe::AtStart),
+            Some(Vec::new()),
+            "确认光标在文档起始处时应建立空基线"
+        );
+        assert_eq!(
+            resolve_tail_from_steps(&steps, |s| {
+                if s == 40 {
+                    TailStepProbe::Failed
+                } else {
+                    TailStepProbe::Text(vec!['你', '好'])
+                }
+            }),
+            Some(vec!['你', '好'])
         );
     }
 }

@@ -63,6 +63,16 @@ pub struct RawBgraImage {
 
 impl RawBgraImage {
     #[inline]
+    fn is_valid(&self) -> bool {
+        self.width > 0
+            && self.height > 0
+            && (self.width as usize)
+                .checked_mul(self.height as usize)
+                .and_then(|n| n.checked_mul(4))
+                .is_some_and(|need| self.data.len() >= need)
+    }
+
+    #[inline]
     fn get_rgb(&self, x: i32, y: i32) -> (u8, u8, u8) {
         let idx = ((y * self.width + x) * 4) as usize;
         (self.data[idx + 2], self.data[idx + 1], self.data[idx])
@@ -272,7 +282,15 @@ pub fn segment_strip_from_buffer(
     merge_cjk_gaps: bool,
     enable_bg_mask: bool,
 ) -> Vec<CapturedCell> {
-    if inner_rel.right <= inner_rel.left || inner_rel.bottom <= inner_rel.top || max_chars == 0 {
+    if !img.is_valid()
+        || inner_rel.left < 0
+        || inner_rel.top < 0
+        || inner_rel.right > img.width
+        || inner_rel.bottom > img.height
+        || inner_rel.right <= inner_rel.left
+        || inner_rel.bottom <= inner_rel.top
+        || max_chars == 0
+    {
         return Vec::new();
     }
 
@@ -448,11 +466,11 @@ pub fn diff_preedit_strip_from_buffers(
         raw_spans.push((s, inner_rel.right));
     }
 
-    // 过滤孤立闪烁光标竖条（宽 <= 2 且全高连续竖直占比 >= 0.80；小写 'l' 因上下行衬边占比明显更低不会被误杀）
+    // 过滤最多 3px 宽（HiDPI 光标）的全高闪烁光标竖条；小写 'l' 因上下行衬边占比明显更低不会被误杀
     let spans: Vec<(i32, i32)> = raw_spans
         .into_iter()
         .filter(|&(s, e)| {
-            if (e - s) <= 2 && (inner_rel.bottom - inner_rel.top) >= 10 {
+            if (e - s) <= 3 && (inner_rel.bottom - inner_rel.top) >= 10 {
                 let all_caret_cols = (s..e).all(|x| {
                     longest_vertical_run_ratio(after, x, inner_rel.top, inner_rel.bottom, bg_color)
                         >= 0.80
@@ -590,12 +608,12 @@ pub fn diff_preedit_2d_entry_from_buffers(
             spans.push((s, inner_rel.right, y0, y1));
         }
 
-        // 剔除孤立闪烁光标竖条（宽 <= 2 且竖直连续墨迹贯穿接近完整行高）
+        // 剔除孤立闪烁光标竖条（最多 3px 宽且竖直连续墨迹贯穿接近完整行高）
         spans
             .into_iter()
             .filter(|&(s, e, y0, y1)| {
                 let span_h = y1 - y0 + 1;
-                if (e - s) <= 2 && span_h >= 12 && (span_h as f32) >= est_hint * 0.82 {
+                if (e - s) <= 3 && span_h >= 12 && (span_h as f32) >= est_hint * 0.82 {
                     let all_caret = (s..e).all(|x| {
                         longest_vertical_run_ratio(after, x, y0, y1 + 1, bg_color) >= 0.88
                     });
@@ -1694,5 +1712,76 @@ mod tests {
             true,
         )
         .is_none());
+    }
+}
+
+// ===================== 缺陷复现测试（在原始代码 9bceaaa 上失败，修复后通过） =====================
+#[cfg(test)]
+mod bug_proofs {
+    use super::*;
+
+    fn solid(w: i32, h: i32) -> RawBgraImage {
+        RawBgraImage {
+            width: w,
+            height: h,
+            data: vec![255u8; (w * h * 4) as usize],
+        }
+    }
+
+    fn fill(img: &mut RawBgraImage, xs: std::ops::Range<i32>, ys: std::ops::Range<i32>, v: u8) {
+        for y in ys {
+            for x in xs.clone() {
+                let i = ((y * img.width + x) * 4) as usize;
+                img.data[i] = v;
+                img.data[i + 1] = v;
+                img.data[i + 2] = v;
+            }
+        }
+    }
+
+    /// BUG-04：HiDPI（150%~300%）下光标宽 3px，微信拼音行带 Diff 把光标闪亮当成新拼音字母上浮。
+    #[test]
+    fn bug04_preedit_line_ignores_three_pixel_caret_blink() {
+        let blank = solid(80, 32);
+        let mut blink = blank.clone();
+        fill(&mut blink, 14..17, 5..25, 0);
+        let grab = ScreenRect { left: 0, top: 0, right: 80, bottom: 32 };
+        let line = ScreenRect { left: 4, top: 5, right: 76, bottom: 25 };
+        let cell = diff_preedit_strip_from_buffers(&blank, &blink, grab, line, 4, 20.0, true);
+        assert!(
+            cell.is_none(),
+            "3px 光标闪亮被当成字母: {:?}",
+            cell.map(|c| c.screen_rect)
+        );
+    }
+
+    /// BUG-05：微信空对话框首个拼音字母右侧紧跟 3px 光标时，被抓出来上浮的是光标而不是字母。
+    #[test]
+    fn bug05_empty_box_first_letter_not_replaced_by_three_pixel_caret() {
+        let blank = solid(80, 42);
+        let mut frame = blank.clone();
+        fill(&mut frame, 10..13, 14..26, 30); // 字母（矮）
+        fill(&mut frame, 16..19, 8..28, 0); // 3px 全高光标
+        let grab = ScreenRect { left: 0, top: 0, right: 80, bottom: 42 };
+        let inner = ScreenRect { left: 3, top: 3, right: 77, bottom: 39 };
+        let m = diff_preedit_2d_entry_from_buffers(&blank, &frame, grab, inner, 20.0, true, true);
+        assert_eq!(
+            m.map(|m| (m.cell.screen_rect.left, m.cell.screen_rect.right)),
+            Some((10, 13))
+        );
+    }
+
+    /// BUG-23：`segment_strip_from_buffer` 缺少 `inner_rel` 越界与缓冲字节长度校验，
+    /// 当上层传入越界区域或截断缓冲时直接索引 `img.get_rgb` panic 导致整个后台定位线程崩溃。
+    #[test]
+    fn bug23_segment_strip_oob_or_truncated_buffer_must_not_panic() {
+        let valid = solid(20, 24);
+        let grab = ScreenRect { left: 0, top: 0, right: 20, bottom: 24 };
+        let oob = ScreenRect { left: 3, top: 3, right: 25, bottom: 21 };
+        assert!(segment_strip_from_buffer(&valid, grab, oob, 18.0, 4, true, true).is_empty());
+
+        let truncated = RawBgraImage { width: 20, height: 24, data: vec![255; 16] };
+        let inner = ScreenRect { left: 3, top: 3, right: 17, bottom: 21 };
+        assert!(segment_strip_from_buffer(&truncated, grab, inner, 18.0, 4, true, true).is_empty());
     }
 }

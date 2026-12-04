@@ -207,15 +207,17 @@ impl Animator {
         if is_ime_commit {
             let commit_min_left = kept.iter().map(|e| e.screen_rect.left).min().unwrap_or(0);
             let commit_top = first.screen_rect.top;
+            // 按实际字高（适配 150%/200% HiDPI）推导同行 Y 容差：既清理同行不同基线高度的拼音，又不误清上一行旧字。
+            let row_tol = ((first.screen_rect.height() as f32 * 0.85).round() as i32).max(16);
             // 按水平中心判定：仅清除起点右侧同行的残留拼音粒子与冷却记录，防止旧拼音残影悬空或冷却拦截新中文；
             // 紧贴新词左侧的已输入旧字（例如 '好' 占 86..100，中心 93 < 100）仍完整保留 30s 冷却保护。
             self.particles.retain(|p| {
                 let center_x = (p.screen_rect.left + p.screen_rect.right) / 2;
-                (p.screen_rect.top - commit_top).abs() > 16 || center_x < commit_min_left
+                (p.screen_rect.top - commit_top).abs() > row_tol || center_x < commit_min_left
             });
             self.recent_rects.retain(|&(r, _)| {
                 let center_x = (r.left + r.right) / 2;
-                (r.top - commit_top).abs() > 16 || center_x < commit_min_left
+                (r.top - commit_top).abs() > row_tol || center_x < commit_min_left
             });
         }
 
@@ -602,5 +604,88 @@ mod tests {
         assert!(animator
             .snapshots(t_long + Duration::from_millis(225))
             .is_empty());
+    }
+}
+
+// ===================== 缺陷复现测试（在原始代码 9bceaaa 上失败，修复后通过） =====================
+#[cfg(test)]
+mod bug_proofs {
+    use super::*;
+    use std::time::Duration;
+
+    /// BUG-03（用户可见后果）：配置写 `opacity = nan` 后，背景遮罩照常盖住原字，
+    /// 但上浮字形的 alpha 恒为 NaN，overlay 只在 alpha > 0.005 时绘制 → 刚打的字在动画期间直接消失。
+    #[test]
+    fn bug03_nan_opacity_config_still_renders_rising_glyph() {
+        let mut cfg: Config = toml::from_str("config_version = 5\nopacity = nan").unwrap();
+        cfg.sanitize();
+        let mut animator = Animator::new();
+        let t0 = Instant::now();
+        let ev = SpawnGlyphEvent {
+            screen_rect: ScreenRect { left: 100, top: 200, right: 114, bottom: 220 },
+            dpi_scale: 1.0,
+            bg_color: (255, 255, 255),
+            use_bg_mask: true,
+            captured_glyph: None,
+            fallback_char: Some('a'),
+            fallback_fg_color: (0.1, 0.1, 0.1),
+            delay_ms: 0,
+        };
+        animator.spawn_batch(vec![ev], false, &cfg, t0);
+        let snaps = animator.snapshots(t0 + Duration::from_millis(150));
+        assert_eq!(snaps.len(), 1);
+        assert!(snaps[0].mask_active, "遮罩会盖住原字");
+        assert!(snaps[0].alpha > 0.005, "上浮字形必须可见，实际 alpha = {}", snaps[0].alpha);
+    }
+
+    /// BUG-21：高 DPI（如 200% 缩放，字高 ~40px）下同行英文字母拼音和汉字上缘差值可超过固定 16px，
+    /// 硬编码 `16` 会漏清同行的残留拼音粒子，造成旧拼音和汉字重叠闪烁；而上一行旧字（差 > 0.85*h）不能被误清。
+    #[test]
+    fn bug21_hidpi_ime_commit_clears_orphan_pinyin_on_same_line() {
+        let mut animator = Animator::new();
+        let cfg = Config::default();
+        let t0 = Instant::now();
+
+        let prev_line = SpawnGlyphEvent {
+            screen_rect: ScreenRect { left: 100, top: 120, right: 136, bottom: 160 },
+            dpi_scale: 2.0,
+            bg_color: (255, 255, 255),
+            use_bg_mask: true,
+            captured_glyph: None,
+            fallback_char: Some('上'),
+            fallback_fg_color: (0.1, 0.1, 0.1),
+            delay_ms: 0,
+        };
+        let pinyin_n = SpawnGlyphEvent {
+            screen_rect: ScreenRect { left: 100, top: 200, right: 118, bottom: 240 },
+            dpi_scale: 2.0,
+            bg_color: (255, 255, 255),
+            use_bg_mask: true,
+            captured_glyph: None,
+            fallback_char: Some('n'),
+            fallback_fg_color: (0.1, 0.1, 0.1),
+            delay_ms: 0,
+        };
+        animator.spawn_batch(vec![prev_line], false, &cfg, t0);
+        animator.spawn_batch(vec![pinyin_n], false, &cfg, t0 + Duration::from_millis(10));
+
+        let zh_commit = SpawnGlyphEvent {
+            screen_rect: ScreenRect { left: 100, top: 180, right: 136, bottom: 220 },
+            dpi_scale: 2.0,
+            bg_color: (255, 255, 255),
+            use_bg_mask: true,
+            captured_glyph: None,
+            fallback_char: Some('你'),
+            fallback_fg_color: (0.1, 0.1, 0.1),
+            delay_ms: 0,
+        };
+        animator.spawn_batch(vec![zh_commit], true, &cfg, t0 + Duration::from_millis(20));
+
+        let active: Vec<char> = animator
+            .snapshots(t0 + Duration::from_millis(40))
+            .iter()
+            .filter_map(|s| s.fallback_char)
+            .collect();
+        assert_eq!(active, vec!['上', '你'], "残留拼音 'n' 必须被清除且上一行 '上' 保留");
     }
 }

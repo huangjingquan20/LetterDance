@@ -22,13 +22,13 @@ use windows::Win32::UI::Controls::{
     TBM_SETPAGESIZE, TBM_SETPOS, TBM_SETRANGE, TBM_SETTICFREQ, TBS_AUTOTICKS, TB_ENDTRACK,
     TB_THUMBPOSITION, TRACKBAR_CLASSW,
 };
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    GetCursorPos, IsWindow, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowPos,
-    SetWindowTextW, ShowWindow, BS_PUSHBUTTON, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_HSCROLL,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, IsWindow,
+    RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowPos, SetWindowTextW,
+    ShowWindow, BS_PUSHBUTTON, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE,
+    SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_HSCROLL,
     WM_NCDESTROY, WM_SETFONT, WM_USER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_TOPMOST,
     WS_EX_WINDOWEDGE, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
@@ -257,18 +257,7 @@ fn create_settings_window(
 
     let client_w = px(390);
     let client_h = px(244);
-    let mut win_rect = RECT {
-        left: 0,
-        top: 0,
-        right: client_w,
-        bottom: client_h,
-    };
-    // SAFETY: 根据客户区反算包含标题栏的窗口实际像素外框。
-    unsafe {
-        let _ = AdjustWindowRectEx(&mut win_rect, style, false, ex_style);
-    }
-    let outer_w = win_rect.right - win_rect.left;
-    let outer_h = win_rect.bottom - win_rect.top;
+    let (outer_w, outer_h) = compute_settings_outer_size(client_w, client_h, style, ex_style, dpi);
     // SAFETY: 居中并调整到精确 DPI 缩放尺寸与置顶 Z 序。
     unsafe {
         let _ = SetWindowPos(
@@ -649,6 +638,26 @@ fn get_active_monitor_center() -> (i32, i32) {
     }
 }
 
+fn compute_settings_outer_size(
+    client_w: i32,
+    client_h: i32,
+    style: WINDOW_STYLE,
+    ex_style: WINDOW_EX_STYLE,
+    dpi: u32,
+) -> (i32, i32) {
+    let mut win_rect = RECT {
+        left: 0,
+        top: 0,
+        right: client_w,
+        bottom: client_h,
+    };
+    // SAFETY: 按窗口所在显示器 DPI 计算包含标题栏的实际外框像素尺寸，避免高分屏裁切底部按钮。
+    unsafe {
+        let _ = AdjustWindowRectExForDpi(&mut win_rect, style, false, ex_style, dpi);
+    }
+    (win_rect.right - win_rect.left, win_rect.bottom - win_rect.top)
+}
+
 unsafe extern "system" fn settings_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -751,5 +760,33 @@ unsafe extern "system" fn settings_wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+// ===================== 缺陷复现测试（在原始代码 9bceaaa 上失败，修复后通过） =====================
+#[cfg(test)]
+mod bug_proofs {
+    use super::*;
+
+    /// BUG-17：系统非 100% DPI 或多屏混用 DPI 时，用 `AdjustWindowRectEx` 会按系统 DPI 而非目标显示器 DPI
+    /// 计算标题栏和边框高度，导致设置窗在 4K 200% 副屏少算 ~15px 裁切底部按钮或在 100% 屏多留白。
+    #[test]
+    fn bug17_settings_outer_size_matches_per_monitor_dpi() {
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+        let ex_style = WS_EX_WINDOWEDGE | WS_EX_TOPMOST;
+        for dpi in [96u32, 144, 192] {
+            let s = dpi as f32 / 96.0;
+            let cw = (390.0 * s).round() as i32;
+            let ch = (244.0 * s).round() as i32;
+            let mut expected = RECT { left: 0, top: 0, right: cw, bottom: ch };
+            unsafe {
+                AdjustWindowRectExForDpi(&mut expected, style, false, ex_style, dpi).unwrap();
+            }
+            assert_eq!(
+                compute_settings_outer_size(cw, ch, style, ex_style, dpi),
+                (expected.right - expected.left, expected.bottom - expected.top),
+                "dpi={dpi}"
+            );
+        }
     }
 }

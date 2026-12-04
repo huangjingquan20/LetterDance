@@ -262,11 +262,16 @@ impl Drop for TrayManager {
     }
 }
 
-/// 使用系统默认编辑器打开 `config.toml`；若 Windows 未关联 `.toml` 扩展名则自动回退到记事本打开。
-pub fn open_config_file(path: &Path) {
+/// 打开配置文件前若尚未落盘，应保存当前内存配置，避免覆盖用户刚调整的参数。
+fn ensure_config_file_exists(path: &Path, current_cfg: &Config) {
     if !path.exists() {
-        let _ = Config::default().save_to(&path.to_path_buf());
+        let _ = current_cfg.save_to(path);
     }
+}
+
+/// 使用系统默认编辑器打开 `config.toml`；若 Windows 未关联 `.toml` 扩展名则自动回退到记事本打开。
+pub fn open_config_file(path: &Path, current_cfg: &Config) {
+    ensure_config_file_exists(path, current_cfg);
     let path_h = HSTRING::from(path.as_os_str());
     // SAFETY: 优先用系统关联打开 `config.toml`；按 Win32 `ShellExecuteW` 规范返回值 <= 32 表示失败（如无关联 31）。
     let res = unsafe { ShellExecuteW(None, w!("open"), &path_h, None, None, SW_SHOWNORMAL) };
@@ -426,4 +431,34 @@ fn sd_rounded_box(px: f32, py: f32, bx: f32, by: f32, r: f32) -> f32 {
     let out = qx.max(0.0).hypot(qy.max(0.0));
     let inside = qx.max(qy).min(0.0);
     out + inside - r
+}
+
+// ===================== 缺陷复现测试（在原始代码 9bceaaa 上失败，修复后通过） =====================
+#[cfg(test)]
+mod bug_proofs {
+    use super::*;
+
+    /// BUG-22：`config.toml` 被删除或尚未生成时点击「打开配置文件」，不应写出默认配置丢弃当前已调好的内存参数。
+    #[test]
+    fn bug22_open_config_preserves_active_settings_when_file_missing() {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("letter_dance_bug22_{uniq}.toml"));
+        let _ = std::fs::remove_file(&path);
+
+        let active = Config {
+            duration_ms: 420,
+            float_distance: 13.5,
+            ..Config::default()
+        };
+        ensure_config_file_exists(&path, &active);
+
+        let content = std::fs::read_to_string(&path).expect("应已写出配置文件");
+        let _ = std::fs::remove_file(&path);
+        let parsed: Config = toml::from_str(&content).unwrap();
+        assert_eq!(parsed.duration_ms, 420, "不应丢失当前内存中的 duration_ms");
+        assert!((parsed.float_distance - 13.5).abs() < 1e-4);
+    }
 }

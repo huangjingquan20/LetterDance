@@ -14,7 +14,7 @@ use std::time::Instant;
 use windows::core::{w, HSTRING, PCWSTR, Result};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{
-    COLORREF, D2DERR_RECREATE_TARGET, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+    COLORREF, D2DERR_RECREATE_TARGET, E_INVALIDARG, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
@@ -151,19 +151,18 @@ impl OverlayRenderer {
             return true;
         }
 
-        if let Err(err) = self.draw_snapshots(bbox, &snapshots, font_family) {
-            if err.code() == D2DERR_RECREATE_TARGET {
-                self.bitmap_cache.clear();
-                if let Ok((new_target, new_brush)) = create_dc_target_and_brush(&self.d2d_factory) {
-                    self.dc_target = new_target;
-                    self.brush = new_brush;
-                    let _ = self.draw_snapshots(bbox, &snapshots, font_family);
-                }
-            }
-            return true;
-        }
-
-        self.present_layered_window(bbox);
+        run_draw_with_recovery(
+            self,
+            |r| r.draw_snapshots(bbox, &snapshots, font_family),
+            |r| {
+                r.bitmap_cache.clear();
+                let (new_target, new_brush) = create_dc_target_and_brush(&r.d2d_factory)?;
+                r.dc_target = new_target;
+                r.brush = new_brush;
+                Ok(())
+            },
+            |r| r.present_layered_window(bbox),
+        );
         true
     }
 
@@ -464,10 +463,38 @@ impl OverlayRenderer {
     }
 }
 
+fn run_draw_with_recovery<T>(
+    ctx: &mut T,
+    draw: impl Fn(&mut T) -> Result<()>,
+    recreate: impl Fn(&mut T) -> Result<()>,
+    present: impl Fn(&mut T),
+) {
+    match draw(ctx) {
+        Ok(()) => present(ctx),
+        Err(err) if err.code() == D2DERR_RECREATE_TARGET => {
+            if recreate(ctx).is_ok() && draw(ctx).is_ok() {
+                present(ctx);
+            }
+        }
+        Err(_) => {}
+    }
+}
+
 fn upload_d2d_bitmap(
     target: &ID2D1DCRenderTarget,
     glyph: &CapturedGlyph,
 ) -> Result<ID2D1Bitmap> {
+    if glyph.width == 0 || glyph.height == 0 {
+        return Err(windows::core::Error::from(E_INVALIDARG));
+    }
+    let expected_len = (glyph.width as usize)
+        .checked_mul(glyph.height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| windows::core::Error::from(E_INVALIDARG))?;
+    if glyph.bgra_premul.len() != expected_len {
+        return Err(windows::core::Error::from(E_INVALIDARG));
+    }
+
     let size = D2D_SIZE_U {
         width: glyph.width,
         height: glyph.height,
@@ -562,5 +589,107 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+// ===================== 缺陷复现测试（在原始代码 9bceaaa 上失败，修复后通过） =====================
+#[cfg(test)]
+mod bug_proofs {
+    use super::*;
+
+    /// BUG-18：当 `draw_snapshots` 遇到 `D2DERR_RECREATE_TARGET` 重建渲染目标并重绘成功后，
+    /// 原代码直接 `return true` 跳过了 `present_layered_window`，导致重绘帧没有刷新到屏幕上。
+    #[test]
+    fn bug18_recreate_target_recovery_must_present_redrawn_frame() {
+        struct MockState {
+            draws: usize,
+            recreates: usize,
+            presents: usize,
+            second_draw_ok: bool,
+        }
+
+        let mut ok_case = MockState {
+            draws: 0,
+            recreates: 0,
+            presents: 0,
+            second_draw_ok: true,
+        };
+        run_draw_with_recovery(
+            &mut ok_case,
+            |s| {
+                s.draws += 1;
+                if s.draws == 1 {
+                    Err(windows::core::Error::from(D2DERR_RECREATE_TARGET))
+                } else if s.second_draw_ok {
+                    Ok(())
+                } else {
+                    Err(windows::core::Error::from(E_INVALIDARG))
+                }
+            },
+            |s| {
+                s.recreates += 1;
+                Ok(())
+            },
+            |s| s.presents += 1,
+        );
+        assert_eq!(ok_case.recreates, 1);
+        assert_eq!(ok_case.draws, 2);
+        assert_eq!(ok_case.presents, 1, "重建目标重绘成功后必须刷新分层窗口");
+
+        let mut fail_case = MockState {
+            draws: 0,
+            recreates: 0,
+            presents: 0,
+            second_draw_ok: false,
+        };
+        run_draw_with_recovery(
+            &mut fail_case,
+            |s| {
+                s.draws += 1;
+                if s.draws == 1 {
+                    Err(windows::core::Error::from(D2DERR_RECREATE_TARGET))
+                } else {
+                    Err(windows::core::Error::from(E_INVALIDARG))
+                }
+            },
+            |s| {
+                s.recreates += 1;
+                Ok(())
+            },
+            |s| s.presents += 1,
+        );
+        assert_eq!(fail_case.presents, 0, "重绘仍失败时不得呈现半成品帧");
+    }
+
+    /// BUG-24：`upload_d2d_bitmap` 缺乏尺寸与字节长度校验，对尺寸与缓冲不匹配的字形会越界读取。
+    #[test]
+    fn bug24_upload_d2d_bitmap_rejects_mismatched_buffer_len() {
+        let renderer = OverlayRenderer::new().unwrap();
+        // 预先分配 64 字节底层容量，确保即便未修复的代码也不会在此单测中直接进程崩溃
+        let mut short_buf = Vec::with_capacity(64);
+        short_buf.resize(8, 0u8);
+        let invalid = CapturedGlyph {
+            width: 2,
+            height: 2,
+            bgra_premul: short_buf,
+        };
+        assert!(
+            upload_d2d_bitmap(&renderer.dc_target, &invalid).is_err(),
+            "2x2 BGRA 仅 8 字节时必须拒绝上传"
+        );
+
+        let zero_dim = CapturedGlyph {
+            width: 0,
+            height: 2,
+            bgra_premul: Vec::new(),
+        };
+        assert!(upload_d2d_bitmap(&renderer.dc_target, &zero_dim).is_err());
+
+        let valid = CapturedGlyph {
+            width: 2,
+            height: 2,
+            bgra_premul: vec![0u8; 16],
+        };
+        assert!(upload_d2d_bitmap(&renderer.dc_target, &valid).is_ok());
     }
 }
