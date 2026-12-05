@@ -16,7 +16,7 @@ use crate::win_raii::OwnedRegKey;
 
 const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE_NAME: PCWSTR = w!("LetterDance");
-const CURRENT_CONFIG_VERSION: u32 = 5;
+const CURRENT_CONFIG_VERSION: u32 = 6;
 
 /// 常规英文/拼音逐字输入时严格限制同时渲染的最多字符数：当前新字 + 前 2 个字符 = 共 3 个。
 pub const MAX_CONCURRENT_GLYPHS: usize = 3;
@@ -85,6 +85,8 @@ pub struct Config {
     pub stagger_ms: u32,
     /// 是否启用底层原字背景遮罩（彻底消除重影，默认 `true`）。
     pub enable_bg_mask: bool,
+    /// 是否允许远程桌面/录屏软件捕获浮层（默认 `false` 保持防自捕双保险；开启后切换为 `WDA_NONE` 使 ToDesk/向日葵/OBS 可见）。
+    pub allow_screen_capture: bool,
     /// 兜底 DirectWrite 渲染字体族名称（仅无法提取屏幕原生像素时使用）。
     pub font_family: String,
     /// 兜底字符基础字号。
@@ -111,12 +113,13 @@ impl Default for Config {
             config_version: CURRENT_CONFIG_VERSION,
             enabled: true,
             performance_tier: PerformanceTier::Balanced,
-            duration_ms: 220,
-            float_distance: 7.0,
+            duration_ms: 340,
+            float_distance: 13.0,
             jitter_amplitude: 0.0,
             jitter_rotation_deg: 0.0,
             stagger_ms: 26,
             enable_bg_mask: true,
+            allow_screen_capture: false,
             font_family: "Segoe UI".to_string(),
             font_size: 18.0,
             primary_color: "#3B82F6".to_string(),
@@ -158,10 +161,11 @@ impl Config {
         PathBuf::from("config.toml")
     }
 
-    /// 加载配置文件；若不存在则写出默认配置；若版本低于 `4` 则自动迁移至纯净单一动效默认值。
-    pub fn load_or_create() -> (Self, PathBuf) {
+    /// 加载配置文件；若不存在则写出默认配置并标记 `is_first_run = true`。
+    pub fn load_or_create_with_status() -> (Self, PathBuf, bool) {
         let path = Self::config_path();
-        if path.exists() {
+        let is_first_run = !path.exists();
+        if !is_first_run {
             match fs::read_to_string(&path) {
                 Ok(text) => match toml::from_str::<Config>(text.trim_start_matches('\u{FEFF}')) {
                     Ok(mut cfg) => {
@@ -170,32 +174,39 @@ impl Config {
                         if migrated {
                             let _ = cfg.save_to(&path);
                         }
-                        return (cfg, path);
+                        return (cfg, path, false);
                     }
                     Err(_) => {
                         let mut cfg = Config::default();
                         cfg.sanitize();
-                        return (cfg, path);
+                        return (cfg, path, false);
                     }
                 },
-                Err(_) => return (Config::default(), path),
+                Err(_) => return (Config::default(), path, false),
             }
         }
 
         let mut cfg = Config::default();
         cfg.sanitize();
         let _ = cfg.save_to(&path);
+        (cfg, path, true)
+    }
+
+    /// 加载配置文件；若不存在则写出默认配置；若版本低于当前版本则自动迁移。
+    #[allow(dead_code)]
+    pub fn load_or_create() -> (Self, PathBuf) {
+        let (cfg, path, _) = Self::load_or_create_with_status();
         (cfg, path)
     }
 
-    /// 若加载自旧版 (`config_version < 5`)，按版本增量迁移配置并保留已有用户自定义滑块参数。
+    /// 若加载自旧版 (`config_version < 6`)，按版本增量迁移配置并保留已有用户自定义滑块参数。
     pub fn migrate_if_needed(&mut self) -> bool {
         if self.config_version >= CURRENT_CONFIG_VERSION {
             return false;
         }
         if self.config_version < 4 {
-            self.duration_ms = 220;
-            self.float_distance = 7.0;
+            self.duration_ms = 340;
+            self.float_distance = 13.0;
             self.jitter_amplitude = 0.0;
             self.jitter_rotation_deg = 0.0;
             self.stagger_ms = 26;
@@ -204,6 +215,14 @@ impl Config {
         }
         if self.config_version < 5 {
             self.ime_show_pinyin = true;
+        }
+        if self.config_version < 6 {
+            // 仅当用户仍沿用 v4/v5 未调整的旧版轻微默认值 (220ms / 7.0px) 时升级为清晰可见默认参数；
+            // 已手工微调过任意滑块的参数完整保留。
+            if self.duration_ms == 220 && (self.float_distance - 7.0).abs() < 0.01 {
+                self.duration_ms = 340;
+                self.float_distance = 13.0;
+            }
         }
         self.config_version = CURRENT_CONFIG_VERSION;
         true
@@ -326,19 +345,21 @@ mod tests {
     #[test]
     fn default_config_roundtrip_and_v3_migration() {
         let default_cfg = Config::default();
-        assert_eq!(default_cfg.duration_ms, 220);
-        assert_eq!(default_cfg.float_distance, 7.0);
+        assert_eq!(default_cfg.duration_ms, 340);
+        assert_eq!(default_cfg.float_distance, 13.0);
         assert_eq!(default_cfg.jitter_amplitude, 0.0);
         assert_eq!(default_cfg.jitter_rotation_deg, 0.0);
         assert_eq!(default_cfg.stagger_ms, 26);
         assert!(default_cfg.ime_show_pinyin);
+        assert!(!default_cfg.allow_screen_capture);
 
         let serialized = toml::to_string_pretty(&default_cfg).unwrap();
         let decoded: Config = toml::from_str(&serialized).unwrap();
-        assert_eq!(decoded.config_version, 5);
+        assert_eq!(decoded.config_version, 6);
         assert!(decoded.ime_show_pinyin);
+        assert!(!decoded.allow_screen_capture);
 
-        // 兼容包含旧 `style` 等已移除字段的 v3 配置，并自动迁移至 v5 默认值
+        // 兼容包含旧 `style` 等已移除字段的 v3 配置，并自动迁移至 v6 清晰可见默认值
         let legacy_v3 = r##"
 config_version = 3
 enabled = true
@@ -350,14 +371,14 @@ primary_color = "#FF6B6B"
         let mut legacy_cfg: Config = toml::from_str(legacy_v3).unwrap();
         assert_eq!(legacy_cfg.config_version, 3);
         assert!(legacy_cfg.migrate_if_needed());
-        assert_eq!(legacy_cfg.config_version, 5);
-        assert_eq!(legacy_cfg.duration_ms, 220);
-        assert_eq!(legacy_cfg.float_distance, 7.0);
+        assert_eq!(legacy_cfg.config_version, 6);
+        assert_eq!(legacy_cfg.duration_ms, 340);
+        assert_eq!(legacy_cfg.float_distance, 13.0);
         assert_eq!(legacy_cfg.jitter_amplitude, 0.0);
         assert_eq!(legacy_cfg.primary_color, "#FF6B6B");
         assert!(legacy_cfg.ime_show_pinyin);
 
-        // v4 -> v5 迁移应保留用户自定义滑块参数，仅自动开启拼音动效并升级版本号
+        // v4 -> v6 迁移应保留用户自定义滑块参数，仅自动开启拼音动效并升级版本号
         let legacy_v4 = r##"
 config_version = 4
 enabled = true
@@ -367,10 +388,36 @@ ime_show_pinyin = false
 "##;
         let mut v4_cfg: Config = toml::from_str(legacy_v4).unwrap();
         assert!(v4_cfg.migrate_if_needed());
-        assert_eq!(v4_cfg.config_version, 5);
+        assert_eq!(v4_cfg.config_version, 6);
         assert_eq!(v4_cfg.duration_ms, 320);
         assert_eq!(v4_cfg.jitter_amplitude, 3.0);
         assert!(v4_cfg.ime_show_pinyin);
+
+        // v5 未修改旧默认值 (220ms / 7.0px) 迁移至 v6 清晰可见默认参数 (340ms / 13.0px)
+        let untouched_v5 = r##"
+config_version = 5
+enabled = true
+duration_ms = 220
+float_distance = 7.0
+"##;
+        let mut v5_default_cfg: Config = toml::from_str(untouched_v5).unwrap();
+        assert!(v5_default_cfg.migrate_if_needed());
+        assert_eq!(v5_default_cfg.config_version, 6);
+        assert_eq!(v5_default_cfg.duration_ms, 340);
+        assert_eq!(v5_default_cfg.float_distance, 13.0);
+
+        // v5 用户自定义滑块参数必须完整保留
+        let custom_v5 = r##"
+config_version = 5
+enabled = true
+duration_ms = 520
+float_distance = 21.5
+"##;
+        let mut v5_custom_cfg: Config = toml::from_str(custom_v5).unwrap();
+        assert!(v5_custom_cfg.migrate_if_needed());
+        assert_eq!(v5_custom_cfg.config_version, 6);
+        assert_eq!(v5_custom_cfg.duration_ms, 520);
+        assert!((v5_custom_cfg.float_distance - 21.5).abs() < 1e-4);
     }
 
     #[test]

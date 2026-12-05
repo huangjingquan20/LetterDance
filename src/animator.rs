@@ -454,6 +454,7 @@ mod tests {
     fn custom_jitter_settles_cleanly_to_zero() {
         let mut animator = Animator::new();
         let mut cfg = Config::default();
+        cfg.duration_ms = 220;
         cfg.jitter_amplitude = 5.0;
         cfg.jitter_rotation_deg = 8.0;
         let t0 = Instant::now();
@@ -489,7 +490,8 @@ mod tests {
     #[test]
     fn duplicate_or_overlapping_rect_never_retriggers_previous_letter() {
         let mut animator = Animator::new();
-        let cfg = Config::default();
+        let mut cfg = Config::default();
+        cfg.duration_ms = 220;
         let t0 = Instant::now();
 
         // 输入第一个字母 'h' at x=100
@@ -534,6 +536,7 @@ mod tests {
     fn ime_commit_clears_pinyin_and_animates_all_chinese_chars() {
         let mut animator = Animator::new();
         let mut cfg = Config::default();
+        cfg.duration_ms = 220;
         cfg.jitter_amplitude = 2.0;
         let t0 = Instant::now();
 

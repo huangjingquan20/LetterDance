@@ -26,18 +26,23 @@ use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, IsWindow,
-    RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowPos, SetWindowTextW,
-    ShowWindow, BS_PUSHBUTTON, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE,
-    SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_HSCROLL,
-    WM_NCDESTROY, WM_SETFONT, WM_USER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_TOPMOST,
-    WS_EX_WINDOWEDGE, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    PostMessageW, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowPos,
+    SetWindowTextW, ShowWindow, BS_PUSHBUTTON, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLORSTATIC, WM_HSCROLL, WM_NCDESTROY, WM_SETFONT, WM_USER, WNDCLASSEXW, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_WINDOWEDGE, WS_OVERLAPPED, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE,
 };
 
+use crate::caret_locator::set_playground_edit_hwnd;
 use crate::config::Config;
+use crate::tray::CMD_OPEN_ENV_CHECK;
 use crate::win_raii::{current_module_instance, OwnedFont};
 
 const SETTINGS_CLASS_NAME: PCWSTR = w!("LetterDanceSettingsClass");
 const TBM_GETPOS_MSG: u32 = WM_USER;
+const EM_SETCUEBANNER_MSG: u32 = 0x1501;
+const ES_AUTOHSCROLL_STYLE: u32 = 0x0080;
 const IDCANCEL_ID: usize = 2;
 const SS_LEFT_STYLE: u32 = 0x0000;
 const SS_RIGHT_STYLE: u32 = 0x0002;
@@ -52,12 +57,16 @@ const IDC_ROT_SLIDER: usize = 3040;
 const IDC_ROT_VAL: usize = 3041;
 const IDC_BTN_RESET: usize = 3050;
 const IDC_BTN_CLOSE: usize = 3051;
+const IDC_BTN_DIAG: usize = 3052;
+const IDC_PLAYGROUND_EDIT: usize = 3060;
 
 struct SettingsWindowState {
     hwnd: HWND,
     _font: OwnedFont,
     config: Arc<RwLock<Config>>,
     config_path: PathBuf,
+    control_hwnd: HWND,
+    playground_edit: HWND,
     slider_duration: HWND,
     val_duration: HWND,
     slider_float: HWND,
@@ -73,37 +82,56 @@ thread_local! {
     static CONTROLS_INIT: RefCell<bool> = const { RefCell::new(false) };
 }
 
-/// 打开设置小窗；若已打开则置顶并置前显示（独立函数避免持有 `AppContext` 借用）。
-pub fn open_or_focus_settings(config: Arc<RwLock<Config>>, config_path: PathBuf) {
+/// 打开设置与试打体验窗口；若已打开则恢复置前（保持非置顶，绝不遮挡顶部 `WS_EX_TOPMOST` 动效浮层）。
+pub fn open_or_focus_settings(
+    config: Arc<RwLock<Config>>,
+    config_path: PathBuf,
+    control_hwnd: HWND,
+    focus_playground: bool,
+) {
     let existing = SETTINGS_STATE
-        .with(|slot| slot.borrow().as_ref().map(|s| s.hwnd))
-        .filter(|&hwnd| {
+        .with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(|s| (s.hwnd, s.playground_edit, s.slider_duration))
+        })
+        .filter(|(hwnd, _, _)| {
             // SAFETY: 检查当前线程创建的设置窗口句柄是否仍有效。
-            unsafe { IsWindow(hwnd).as_bool() }
+            unsafe { IsWindow(*hwnd).as_bool() }
         });
-    if let Some(hwnd) = existing {
-        // SAFETY: 若当前仍为有效窗口，恢复并置顶置前。
+    if let Some((hwnd, playground_edit, slider_duration)) = existing {
+        let target_focus = if focus_playground {
+            playground_edit
+        } else {
+            slider_duration
+        };
+        // SAFETY: 恢复并置前窗口，刻意保留 `SWP_NOZORDER` 且不设 `TOPMOST`，确保字母上浮层永远浮于本窗上方。
         unsafe {
             let _ = ShowWindow(hwnd, SW_RESTORE);
             let _ = SetWindowPos(
                 hwnd,
-                HWND_TOPMOST,
+                None,
                 0,
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW,
             );
             let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(target_focus);
         }
         return;
     }
 
     ensure_common_controls_initialized();
-    if let Ok(state) = create_settings_window(Arc::clone(&config), config_path) {
+    if let Ok(state) = create_settings_window(Arc::clone(&config), config_path, control_hwnd) {
         let hwnd = state.hwnd;
-        let first_slider = state.slider_duration;
+        let target_focus = if focus_playground {
+            state.playground_edit
+        } else {
+            state.slider_duration
+        };
         let cfg_snapshot = config.read().ok().map(|g| g.clone());
         SETTINGS_STATE.with(|slot| {
             if let Some(ref cfg) = cfg_snapshot {
@@ -111,21 +139,21 @@ pub fn open_or_focus_settings(config: Arc<RwLock<Config>>, config_path: PathBuf)
             }
             *slot.borrow_mut() = Some(state);
         });
-        // SAFETY: 显示置顶设置窗口并设焦点至首个滑块，支持立即用 Esc/Tab/方向键操作。
+        // SAFETY: 显示设置窗口并设焦点至试打体验框或首个滑块；窗口非 `TOPMOST`，保证字母浮层清晰可见。
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetWindowPos(
                 hwnd,
-                HWND_TOPMOST,
+                None,
                 0,
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW,
             );
             let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
-            let _ = SetFocus(first_slider);
+            let _ = SetFocus(target_focus);
         }
     }
 }
@@ -212,6 +240,7 @@ fn ensure_common_controls_initialized() {
 fn create_settings_window(
     config: Arc<RwLock<Config>>,
     config_path: PathBuf,
+    control_hwnd: HWND,
 ) -> windows::core::Result<SettingsWindowState> {
     let hinstance = current_module_instance();
 
@@ -228,21 +257,22 @@ fn create_settings_window(
         let _ = RegisterClassExW(&wc);
     }
 
+    // 刻意不设置 `WS_EX_TOPMOST`，确保 `LetterDanceOverlayClass` 置顶动画浮层不被设置窗自身遮挡。
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    let ex_style = WS_EX_WINDOWEDGE | WS_EX_TOPMOST;
+    let ex_style = WS_EX_WINDOWEDGE;
 
     let (center_x, center_y) = get_active_monitor_center();
-    // SAFETY: 创建固定大小原生设置小窗。
+    // SAFETY: 创建原生设置与试打体验窗口。
     let hwnd = unsafe {
         CreateWindowExW(
             ex_style,
             SETTINGS_CLASS_NAME,
-            w!("LetterDance 参数设置"),
+            w!("LetterDance 参数设置与打字试打体验"),
             style,
-            center_x - 195,
-            center_y - 130,
-            390,
-            260,
+            center_x - 210,
+            center_y - 165,
+            420,
+            340,
             None,
             None,
             hinstance,
@@ -255,19 +285,19 @@ fn create_settings_window(
     let s = dpi as f32 / 96.0;
     let px = |logical: i32| -> i32 { (logical as f32 * s).round() as i32 };
 
-    let client_w = px(390);
-    let client_h = px(244);
+    let client_w = px(420);
+    let client_h = px(316);
     let (outer_w, outer_h) = compute_settings_outer_size(client_w, client_h, style, ex_style, dpi);
-    // SAFETY: 居中并调整到精确 DPI 缩放尺寸与置顶 Z 序。
+    // SAFETY: 居中并调整到精确 DPI 缩放尺寸（保持非置顶 Z 序，不遮挡字母浮层）。
     unsafe {
         let _ = SetWindowPos(
             hwnd,
-            HWND_TOPMOST,
+            None,
             center_x - outer_w / 2,
             center_y - outer_h / 2,
             outer_w,
             outer_h,
-            Default::default(),
+            SWP_NOZORDER,
         );
     }
 
@@ -292,14 +322,72 @@ fn create_settings_window(
     };
     let font = OwnedFont(hfont);
 
-    let label_x = px(18);
+    let margin = px(18);
+    // 0. 顶部就绪引导提示 + 内置实时试打体验框
+    let _ = create_static_with_id(
+        hwnd,
+        font.hfont(),
+        margin,
+        px(14),
+        client_w - margin * 2,
+        px(36),
+        0,
+        "已就绪！无需安装额外运行库，直接在下方试打框或任意软件打字即可预览动效，关闭后常驻右下角托盘。",
+        false,
+    )?;
+
+    let label_x = margin;
     let label_w = px(108);
     let ctrl_x = px(130);
-    let slider_w = px(168);
-    let val_x = px(304);
+    let slider_w = px(198);
+    let val_x = px(334);
     let val_w = px(68);
+
+    create_label(
+        hwnd,
+        font.hfont(),
+        label_x,
+        px(60),
+        label_w,
+        px(28),
+        "试打体验框",
+    );
+
+    let playground_edit = unsafe {
+        CreateWindowExW(
+            WS_EX_CLIENTEDGE,
+            w!("EDIT"),
+            w!(""),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_TABSTOP
+                | WS_BORDER
+                | WINDOW_STYLE(ES_AUTOHSCROLL_STYLE),
+            ctrl_x,
+            px(56),
+            client_w - margin - ctrl_x,
+            px(28),
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::HMENU(IDC_PLAYGROUND_EDIT as *mut _),
+            hinstance,
+            None,
+        )?
+    };
+    apply_font(playground_edit, font.hfont());
+    let cue_text = HSTRING::from("点此打字试一试（支持中英文）...");
+    // SAFETY: 发送 `EM_SETCUEBANNER` (`wParam=0`，获焦即自动清空，绝不干扰字体抓屏)。
+    unsafe {
+        let _ = SendMessageW(
+            playground_edit,
+            EM_SETCUEBANNER_MSG,
+            WPARAM(0),
+            LPARAM(cue_text.as_ptr() as isize),
+        );
+    }
+    set_playground_edit_hwnd(playground_edit.0 as isize);
+
     let row_h = px(40);
-    let mut y = px(22);
+    let mut y = px(102);
 
     // 1. 动画时长 (100 ~ 600 ms, 步进 10 ms -> 10..=60)
     let (slider_duration, val_duration) = create_slider_row(
@@ -387,17 +475,16 @@ fn create_settings_window(
         30,
         5,
     )?;
-    y += row_h + px(14);
+    y += row_h + px(6);
 
-    // 5. 底部按钮行：「恢复默认」与「关闭」
-    let btn_w = px(92);
+    // 5. 底部按钮行：「恢复默认」「运行诊断…」「关闭」
     let btn_h = px(30);
     create_button(
         hwnd,
         font.hfont(),
-        px(18),
+        margin,
         y,
-        btn_w,
+        px(92),
         btn_h,
         IDC_BTN_RESET,
         "恢复默认",
@@ -405,9 +492,19 @@ fn create_settings_window(
     create_button(
         hwnd,
         font.hfont(),
-        client_w - px(18) - btn_w,
+        px(122),
         y,
-        btn_w,
+        px(110),
+        btn_h,
+        IDC_BTN_DIAG,
+        "运行诊断…",
+    )?;
+    create_button(
+        hwnd,
+        font.hfont(),
+        client_w - margin - px(84),
+        y,
+        px(84),
         btn_h,
         IDC_BTN_CLOSE,
         "关闭",
@@ -418,6 +515,8 @@ fn create_settings_window(
         _font: font,
         config,
         config_path,
+        control_hwnd,
+        playground_edit,
         slider_duration,
         val_duration,
         slider_float,
@@ -736,6 +835,26 @@ unsafe extern "system" fn settings_wnd_proc(
                 return LRESULT(0);
             }
 
+            if cmd_id == IDC_BTN_DIAG {
+                let ctrl_hwnd = SETTINGS_STATE.with(|slot| {
+                    slot.borrow().as_ref().map(|st| st.control_hwnd)
+                });
+                if let Some(ctrl) = ctrl_hwnd {
+                    if !ctrl.0.is_null() {
+                        // SAFETY: 先释放 `SETTINGS_STATE` 借用后再向控制窗投递打开诊断面板指令。
+                        unsafe {
+                            let _ = PostMessageW(
+                                ctrl,
+                                WM_COMMAND,
+                                WPARAM(CMD_OPEN_ENV_CHECK as usize),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                }
+                return LRESULT(0);
+            }
+
             if cmd_id == IDC_BTN_CLOSE || cmd_id == IDCANCEL_ID {
                 // SAFETY: 点击关闭按钮或按下 Esc (`IDCANCEL`) 销毁设置小窗。
                 unsafe {
@@ -754,6 +873,7 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_NCDESTROY => {
+            set_playground_edit_hwnd(0);
             SETTINGS_STATE.with(|slot| {
                 *slot.borrow_mut() = None;
             });
@@ -773,11 +893,11 @@ mod bug_proofs {
     #[test]
     fn bug17_settings_outer_size_matches_per_monitor_dpi() {
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-        let ex_style = WS_EX_WINDOWEDGE | WS_EX_TOPMOST;
+        let ex_style = WS_EX_WINDOWEDGE;
         for dpi in [96u32, 144, 192] {
             let s = dpi as f32 / 96.0;
-            let cw = (390.0 * s).round() as i32;
-            let ch = (244.0 * s).round() as i32;
+            let cw = (420.0 * s).round() as i32;
+            let ch = (316.0 * s).round() as i32;
             let mut expected = RECT { left: 0, top: 0, right: cw, bottom: ch };
             unsafe {
                 AdjustWindowRectExForDpi(&mut expected, style, false, ex_style, dpi).unwrap();
@@ -788,5 +908,32 @@ mod bug_proofs {
                 "dpi={dpi}"
             );
         }
+    }
+
+    #[test]
+    fn settings_playground_window_opens_syncs_and_clears_hwnd_on_close() {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let cfg_path = std::env::temp_dir().join(format!("ld_settings_test_{uniq}.toml"));
+        let cfg = Arc::new(RwLock::new(Config::default()));
+        let mgr = SettingsWindowManager::new(Arc::clone(&cfg), cfg_path.clone());
+
+        open_or_focus_settings(Arc::clone(&cfg), cfg_path.clone(), HWND::default(), true);
+        let hwnd = mgr.active_hwnd().expect("settings window must open");
+        let pg_hwnd = SETTINGS_STATE
+            .with(|slot| slot.borrow().as_ref().map(|s| s.playground_edit))
+            .expect("playground edit must exist");
+        assert!(!pg_hwnd.0.is_null());
+
+        mgr.sync_from_config();
+        // 二次置前应复用同一窗口且不报错
+        open_or_focus_settings(Arc::clone(&cfg), cfg_path.clone(), HWND::default(), false);
+        assert_eq!(mgr.active_hwnd(), Some(hwnd));
+
+        mgr.close();
+        assert!(mgr.active_hwnd().is_none());
+        let _ = std::fs::remove_file(&cfg_path);
     }
 }

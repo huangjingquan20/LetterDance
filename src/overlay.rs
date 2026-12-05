@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
 use windows::core::{w, HSTRING, PCWSTR, Result};
@@ -38,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, RegisterClassExW, SetWindowDisplayAffinity, SetWindowPos,
     ShowWindow, UpdateLayeredWindow, HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE,
-    WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WDA_NONE, WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -48,6 +49,25 @@ use crate::win_raii::{current_module_instance, LayeredSurface, OwnedWindow};
 
 const OVERLAY_CLASS_NAME: PCWSTR = w!("LetterDanceOverlayClass");
 const MAX_TEXT_FORMAT_CACHE: usize = 32;
+
+static OVERLAY_FRAMES_RENDERED: AtomicU64 = AtomicU64::new(0);
+static OVERLAY_PRESENT_ERRORS: AtomicU64 = AtomicU64::new(0);
+static OVERLAY_LAST_PRESENT_ERR: AtomicU32 = AtomicU32::new(0);
+
+/// 返回本次运行期间成功提交到桌面分层窗口 (`UpdateLayeredWindow`) 的动画总帧数。
+pub fn rendered_frame_count() -> u64 {
+    OVERLAY_FRAMES_RENDERED.load(Ordering::Relaxed)
+}
+
+/// 返回本次运行期间浮层绘制或提交失败的总次数。
+pub fn present_error_count() -> u64 {
+    OVERLAY_PRESENT_ERRORS.load(Ordering::Relaxed)
+}
+
+/// 返回最近一次浮层提交失败的 HRESULT 错误码（`0` 表示无错误）。
+pub fn last_present_error_code() -> u32 {
+    OVERLAY_LAST_PRESENT_ERR.load(Ordering::Relaxed)
+}
 
 /// 透明穿透置顶浮层渲染器。
 pub struct OverlayRenderer {
@@ -64,8 +84,14 @@ pub struct OverlayRenderer {
 }
 
 impl OverlayRenderer {
-    /// 创建浮层隐藏窗口并初始化 Direct2D / DirectWrite 资源。
+    /// 创建浮层隐藏窗口并初始化 Direct2D / DirectWrite 资源（默认启用防截屏隔离）。
+    #[allow(dead_code)]
     pub fn new() -> Result<Self> {
+        Self::new_with_capture_exclusion(true)
+    }
+
+    /// 创建浮层隐藏窗口，并按需启用或关闭 `WDA_EXCLUDEFROMCAPTURE` 防截屏隔离。
+    pub fn new_with_capture_exclusion(exclude_from_capture: bool) -> Result<Self> {
         let hinstance = current_module_instance();
 
         let wc = WNDCLASSEXW {
@@ -103,10 +129,14 @@ impl OverlayRenderer {
         };
         let window = OwnedWindow(hwnd);
 
-        // 从系统截屏管线排除浮层自身，与不传 CAPTUREBLT 的抓屏策略形成双保险。
-        // SAFETY: `window.hwnd()` 为本进程拥有的顶层窗口。
-        let display_affinity_ok =
-            unsafe { SetWindowDisplayAffinity(window.hwnd(), WDA_EXCLUDEFROMCAPTURE) }.is_ok();
+        // 从系统截屏管线排除浮层自身，与不传 CAPTUREBLT 的抓屏策略形成双保险；
+        // 若用户允许远程协助/录屏可见 (`allow_screen_capture = true`)，则保留默认的 `WDA_NONE`。
+        let display_affinity_ok = if exclude_from_capture {
+            // SAFETY: `window.hwnd()` 为本进程拥有的顶层窗口。
+            unsafe { SetWindowDisplayAffinity(window.hwnd(), WDA_EXCLUDEFROMCAPTURE) }.is_ok()
+        } else {
+            false
+        };
 
         // SAFETY: 创建单线程 Direct2D 工厂。
         let d2d_factory: ID2D1Factory =
@@ -137,6 +167,22 @@ impl OverlayRenderer {
         self.display_affinity_ok
     }
 
+    /// 运行时动态切换浮层防截屏属性（开启远程桌面/录屏可见时切换为 `WDA_NONE`）。
+    pub fn set_capture_excluded(&mut self, excluded: bool) -> bool {
+        let flag = if excluded {
+            WDA_EXCLUDEFROMCAPTURE
+        } else {
+            WDA_NONE
+        };
+        // SAFETY: `self.window.hwnd()` 为本进程拥有的顶层分层浮层窗口。
+        if unsafe { SetWindowDisplayAffinity(self.window.hwnd(), flag) }.is_ok() {
+            self.display_affinity_ok = excluded;
+            true
+        } else {
+            false
+        }
+    }
+
     /// 渲染当前帧所有活跃粒子；若已无活跃粒子则立即隐藏浮层窗口并清理位图缓存。
     pub fn render_frame(
         &mut self,
@@ -157,7 +203,7 @@ impl OverlayRenderer {
             return true;
         }
 
-        run_draw_with_recovery(
+        if let Err(err) = run_draw_with_recovery(
             self,
             |r| r.draw_snapshots(bbox, &snapshots, font_family),
             |r| {
@@ -168,7 +214,10 @@ impl OverlayRenderer {
                 Ok(())
             },
             |r| r.present_layered_window(bbox),
-        );
+        ) {
+            OVERLAY_PRESENT_ERRORS.fetch_add(1, Ordering::Relaxed);
+            OVERLAY_LAST_PRESENT_ERR.store(err.code().0 as u32, Ordering::Relaxed);
+        }
         true
     }
 
@@ -400,9 +449,9 @@ impl OverlayRenderer {
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
 
-        // SAFETY: 提交预乘 Alpha 的离屏 DIBSection 至 DWM 分层窗口。
-        unsafe {
-            let _ = UpdateLayeredWindow(
+        // SAFETY: 提交预乘 Alpha 的离屏 DIBSection 至 DWM 分层窗口，并记录成功帧数或错误码。
+        let update_res = unsafe {
+            UpdateLayeredWindow(
                 self.window.hwnd(),
                 None,
                 Some(&pt_dst),
@@ -412,7 +461,17 @@ impl OverlayRenderer {
                 COLORREF(0),
                 Some(&blend),
                 ULW_ALPHA,
-            );
+            )
+        };
+        match update_res {
+            Ok(()) => {
+                OVERLAY_FRAMES_RENDERED.fetch_add(1, Ordering::Relaxed);
+                OVERLAY_LAST_PRESENT_ERR.store(0, Ordering::Relaxed);
+            }
+            Err(err) => {
+                OVERLAY_PRESENT_ERRORS.fetch_add(1, Ordering::Relaxed);
+                OVERLAY_LAST_PRESENT_ERR.store(err.code().0 as u32, Ordering::Relaxed);
+            }
         }
 
         if !self.visible {
@@ -474,15 +533,19 @@ fn run_draw_with_recovery<T>(
     draw: impl Fn(&mut T) -> Result<()>,
     recreate: impl Fn(&mut T) -> Result<()>,
     present: impl Fn(&mut T),
-) {
+) -> Result<()> {
     match draw(ctx) {
-        Ok(()) => present(ctx),
-        Err(err) if err.code() == D2DERR_RECREATE_TARGET => {
-            if recreate(ctx).is_ok() && draw(ctx).is_ok() {
-                present(ctx);
-            }
+        Ok(()) => {
+            present(ctx);
+            Ok(())
         }
-        Err(_) => {}
+        Err(err) if err.code() == D2DERR_RECREATE_TARGET => {
+            recreate(ctx)?;
+            draw(ctx)?;
+            present(ctx);
+            Ok(())
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -637,7 +700,8 @@ mod bug_proofs {
                 Ok(())
             },
             |s| s.presents += 1,
-        );
+        )
+        .unwrap();
         assert_eq!(ok_case.recreates, 1);
         assert_eq!(ok_case.draws, 2);
         assert_eq!(ok_case.presents, 1, "重建目标重绘成功后必须刷新分层窗口");
@@ -648,7 +712,7 @@ mod bug_proofs {
             presents: 0,
             second_draw_ok: false,
         };
-        run_draw_with_recovery(
+        let fail_res = run_draw_with_recovery(
             &mut fail_case,
             |s| {
                 s.draws += 1;
@@ -664,6 +728,7 @@ mod bug_proofs {
             },
             |s| s.presents += 1,
         );
+        assert!(fail_res.is_err());
         assert_eq!(fail_case.presents, 0, "重绘仍失败时不得呈现半成品帧");
     }
 

@@ -31,6 +31,8 @@ use crate::win_raii::{HotKeyGuard, OwnedBitmap, OwnedIcon, OwnedMenu};
 pub const WM_APP_TRAY: u32 = WM_APP + 1;
 /// 后台定位线程唤醒主渲染循环的自定义消息 ID。
 pub const WM_APP_WAKE: u32 = WM_APP + 2;
+/// 重复启动新实例时通知已运行实例唤起主体验窗的消息 ID。
+pub const WM_APP_ACTIVATE_UI: u32 = WM_APP + 3;
 
 const TRAY_ICON_UID: u32 = 1001;
 pub const HOTKEY_TOGGLE_ID: i32 = 1;
@@ -39,6 +41,7 @@ pub const HOTKEY_TOGGLE_ID: i32 = 1;
 pub const CMD_TOGGLE_ENABLED: u16 = 2001;
 pub const CMD_OPEN_SETTINGS: u16 = 2002;
 pub const CMD_OPEN_ENV_CHECK: u16 = 2003;
+pub const CMD_OPEN_PLAYGROUND: u16 = 2004;
 pub const CMD_TIER_HIGH: u16 = 2020;
 pub const CMD_TIER_BALANCED: u16 = 2021;
 pub const CMD_TIER_ECO: u16 = 2022;
@@ -132,13 +135,13 @@ impl TrayManager {
             menu.0,
             MF_STRING,
             CMD_OPEN_SETTINGS as usize,
-            w!("参数设置…"),
+            w!("参数设置与试打体验…"),
         )?;
         append_item(
             menu.0,
             MF_STRING,
             CMD_OPEN_ENV_CHECK as usize,
-            w!("环境自检与修复…"),
+            w!("运行状态与故障诊断…"),
         )?;
 
         append_separator(menu.0)?;

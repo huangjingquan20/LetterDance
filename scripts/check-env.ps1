@@ -326,7 +326,8 @@ function Install-VcRedistX64 {
 }
 
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "         LetterDance Windows 运行环境检查与一键修复工具" -ForegroundColor Cyan
+Write-Host "         LetterDance Windows 运行环境诊断工具" -ForegroundColor Cyan
+Write-Host "   (安装 Setup.exe 或单文件版即可直接用，无需安装 Rust/VS/VC++)" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host ""
 
@@ -357,6 +358,7 @@ if (-not $is64Os) {
 # 2. 检查目标 exe、CRT 链接方式与下载锁定标记
 $targetExe = Resolve-TargetExe -ExplicitPath $ExePath
 $needsDynamicCrt = $false
+$hasStaticCrt = $false
 $hasMotw = $false
 if ($targetExe) {
     $peInfo = Get-PeImportDlls -Path $targetExe
@@ -366,7 +368,8 @@ if ($targetExe) {
             $needsDynamicCrt = $true
             Write-ResultLine -Level "INFO" -Title "目标程序：$targetExe" -Detail "CRT 链接模式：动态链接（导入 $($vcImports -join ', ')，强依赖系统 VC++ x64 运行库）"
         } else {
-            Write-ResultLine -Level "OK" -Title "目标程序已静态内置运行库 (+crt-static)：$targetExe" -Detail "导入表中无 VCRUNTIME140.dll，在纯净系统上亦可独立启动。"
+            $hasStaticCrt = $true
+            Write-ResultLine -Level "OK" -Title "零外部依赖，已静态内置运行库 (+crt-static)：$targetExe" -Detail "导入表中无 VCRUNTIME140.dll，纯净 Windows 10/11 安装后即可直接运行，无需任何编译或运行库环境。"
         }
     } else {
         Write-ResultLine -Level "WARN" -Title "找到程序但无法解析 PE 导入表：$targetExe" -Detail $peInfo.Error
@@ -380,30 +383,33 @@ if ($targetExe) {
         Write-ResultLine -Level "OK" -Title "程序文件无下载安全锁定标记"
     }
 } else {
-    Write-ResultLine -Level "INFO" -Title "未在当前目录自动定位到 letter_dance.exe，仅检查系统运行环境" -Detail "可将本脚本放在 letter_dance.exe 同目录，或传参 -ExePath <路径>。"
+    Write-ResultLine -Level "INFO" -Title "未在当前目录自动定位到 letter_dance.exe，仅检查系统运行环境" -Detail "可将本脚本放在程序同目录，或传参 -ExePath <路径>。"
 }
 
-# 3. 检查 VC++ 2015-2022 (x64) 运行库
+# 3. 检查运行库必要性（仅针对旧版动态链接构建；新版 +crt-static 零外部依赖）
 $vcState = Test-VcRedistX64
-if ($vcState.Installed) {
+if ($hasStaticCrt) {
+    $hostNote = if ($vcState.Installed) { "主机亦自带 $($vcState.Version)" } else { "主机未装 VC++ 运行库，但本静态版完全不需要" }
+    Write-ResultLine -Level "OK" -Title "无需额外安装 VC++ / Rust / VS 等外部环境" -Detail "仅开发源码二次编译才需要 Rust/VS，普通用户安装即用。（$hostNote）"
+} elseif ($vcState.Installed) {
     $verLabel = if ($vcState.Version) { $vcState.Version } else { "System32\vcruntime140.dll 就绪" }
     Write-ResultLine -Level "OK" -Title "Visual C++ 2015-2022 (x64) 运行库已安装 ($verLabel)"
 } elseif ($needsDynamicCrt) {
-    Write-ResultLine -Level "ERROR" -Title "缺少 Visual C++ 2015-2022 (x64) 运行库！" -Detail "目标 exe 为动态链接构建，缺少 vcruntime140.dll 将直接无法启动。"
+    Write-ResultLine -Level "ERROR" -Title "缺少 Visual C++ 2015-2022 (x64) 运行库！" -Detail "当前检测到旧版动态链接 exe，建议直接下载最新 Setup.exe 或安装 VC++ x64 运行库。"
 } else {
-    Write-ResultLine -Level "WARN" -Title "系统未安装 Visual C++ 2015-2022 (x64) 运行库" -Detail "若使用本仓库静态链接最新版可直接运行；若运行 v0.1.1 等早期包则必须先安装。"
+    Write-ResultLine -Level "INFO" -Title "系统未预装 VC++ x64 运行库（新版 Setup.exe / 单文件版已静态内置，可直接运行）"
 }
 
-# 4. 检查系统图形与无障碍组件
+# 4. 检查 Windows 系统自带 6 项核心组件
 $sys32 = Join-Path $env:WINDIR "System32"
 $missingSysDlls = @()
-foreach ($dll in @("d2d1.dll", "dwrite.dll", "UIAutomationCore.dll")) {
+foreach ($dll in @("d2d1.dll", "dwrite.dll", "UIAutomationCore.dll", "oleacc.dll", "imm32.dll", "shcore.dll")) {
     if (-not (Test-Path -LiteralPath (Join-Path $sys32 $dll) -PathType Leaf)) {
         $missingSysDlls += $dll
     }
 }
 if ($missingSysDlls.Count -eq 0) {
-    Write-ResultLine -Level "OK" -Title "Direct2D / DirectWrite / UIAutomationCore 系统核心组件完整"
+    Write-ResultLine -Level "OK" -Title "Direct2D / DirectWrite / UIA / IME 系统内置核心组件全部就绪 (6/6)"
 } else {
     Write-ResultLine -Level "ERROR" -Title "System32 缺少系统核心组件：$($missingSysDlls -join ', ')" -Detail "请用管理员终端运行 sfc /scannow 修复精简或受损的 Windows 组件。"
 }
@@ -411,7 +417,7 @@ if ($missingSysDlls.Count -eq 0) {
 # 5. 智能应用控制 & 远程桌面会话
 $sacReg = Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy" -Name "VerifiedAndReputablePolicyState" -ErrorAction SilentlyContinue
 if ($null -ne $sacReg -and $sacReg.VerifiedAndReputablePolicyState -eq 1) {
-    Write-ResultLine -Level "WARN" -Title "Windows 智能应用控制 (Smart App Control) 处于强制拦截模式" -Detail "未签名软件可能被拦截。无法通过脚本自动关闭，可在 Windows 安全中心查看或改用本机源码编译。"
+    Write-ResultLine -Level "WARN" -Title "Windows 智能应用控制 (Smart App Control) 处于强制拦截模式" -Detail "未商业签名程序可能被拦截。无法通过脚本自动关闭，请右键解除锁定或在 Windows 安全中心查看状态。"
 } else {
     Write-ResultLine -Level "OK" -Title "未检测到智能应用控制强制拦截策略"
 }
@@ -476,32 +482,19 @@ if (-not $CheckOnly) {
         }
     }
 
-    if (-not $vcState.Installed) {
+    if (-not $vcState.Installed -and $needsDynamicCrt) {
         $doVc = $Install.IsPresent
         if (-not $doVc) {
             Write-Host ""
-            $prompt = if ($needsDynamicCrt) {
-                "检测到缺少 VC++ 2015-2022 (x64) 运行库（必需），是否立即自动安装？[Y/n]"
-            } else {
-                "系统未检测到 VC++ 2015-2022 (x64) 运行库（当前静态版可免装启动，补装可兼容旧版），是否现在安装？[y/N]"
-            }
-            $ans = Read-Host $prompt
-            if ($needsDynamicCrt) {
-                $doVc = ([string]::IsNullOrWhiteSpace($ans) -or $ans -match "^[Yy]")
-            } else {
-                $doVc = ($ans -match "^[Yy]")
-            }
+            $ans = Read-Host "检测到旧版动态链接程序缺少 VC++ 2015-2022 (x64) 运行库，是否立即自动安装？[Y/n]"
+            $doVc = ([string]::IsNullOrWhiteSpace($ans) -or $ans -match "^[Yy]")
         }
         if ($doVc) {
             $ok = Install-VcRedistX64
             if ($ok) {
                 $vcAfter = Test-VcRedistX64
                 if ($vcAfter.Installed) {
-                    if ($needsDynamicCrt) {
-                        $script:ErrorCount = [Math]::Max(0, $script:ErrorCount - 1)
-                    } else {
-                        $script:WarnCount = [Math]::Max(0, $script:WarnCount - 1)
-                    }
+                    $script:ErrorCount = [Math]::Max(0, $script:ErrorCount - 1)
                 }
             }
         }
@@ -542,12 +535,12 @@ Write-Host ""
 Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
 Write-Host "检查总结：异常/缺失 $($script:ErrorCount) 项，注意 $($script:WarnCount) 项。" -ForegroundColor Cyan
 Write-Host ""
-Write-Host "【如果程序已能启动但打字看不到特效，无法靠装运行库解决的常见原因】： " -ForegroundColor Yellow
-Write-Host "  1. 右键托盘图标 ->「环境自检与修复…」，直接在应用内查看实体按键计数、COM/UIA 与配置状态。"
-Write-Host "  2. 若正在用 ToDesk / 向日葵 / RDP 远程桌面看朋友电脑：防截屏机制会让远程端看不见特效，请直接看实体电脑屏幕！"
-Write-Host "  3. 若曾「以管理员运行」却没退出旧图标：先退出右下角 ^ 托盘折叠区里的旧进程再重开。"
-Write-Host "  4. 被 360 / 火绒 / 电脑管家 / 反作弊拦截全局键盘钩子：请将 letter_dance.exe 加入安全软件信任白名单。"
-Write-Host "  5. 出厂默认上浮幅度偏轻 (220ms / 7px)：左键托盘图标打开「参数设置」调大动画时长和上浮距离即可清晰可见。"
+Write-Host "【如果程序已能启动但个别软件内看不到特效，常见原因说明】： " -ForegroundColor Yellow
+Write-Host "  1. 右键托盘图标 ->「运行状态与故障诊断…」，直接查看 5 阶段实测计数与拦截原因。"
+Write-Host "  2. 若正在用 ToDesk / 向日葵 / RDP 远程桌面查看：可在上述诊断面板一键开启「允许远程/录屏画面显示动效」。"
+Write-Host "  3. 若曾「以管理员运行」却没退出旧图标：再次双击 exe 已支持自动唤醒，或用诊断窗「以管理员身份重启」。"
+Write-Host "  4. 若提示物理按键为 0（被 360 / 火绒 / 电脑管家 / 反作弊拦截）：将 letter_dance.exe 加入信任白名单。"
+Write-Host "  5. 默认参数已设为清晰可见幅度 (340ms / 13px)，可在试打体验窗内随时拖动滑块调节。"
 Write-Host ""
 
 if ($script:ErrorCount -gt 0) {

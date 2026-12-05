@@ -24,56 +24,36 @@
 ### System Requirements
 
 - **OS**: Windows 10 (64-bit, Version **1703** / Build 15063+; **2004** / Build 19041+ recommended) or Windows 11 (64-bit)
-- **Graphics**: Any GPU or software rendering via Direct2D (no discrete GPU required)
-- **Runtime**: Release builds statically link the C++ runtime (`+crt-static`). For older releases (e.g. `v0.1.1`) or dynamic builds, install [Visual C++ Redistributable 2015–2022 (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe) or run the environment script below.
+- **Graphics**: Any GPU or built-in Windows display output (no discrete GPU required)
+- **Zero External Dependencies**: All releases are statically compiled (`+crt-static`). **End users do NOT need to install VC++ Redistributable, Rust, Visual Studio, or any runtime environment** — just install and type!
 
 ### Usage
 
-1. Go to [GitHub Releases](../../releases) and download either:
-   - **`LetterDance-v*-windows-x64.exe`**: Standalone single-file executable (statically linked, double-click to run directly); or
-   - **`LetterDance-v*-windows-x64.zip`**: Full archive containing `letter_dance.exe` plus `check-env.ps1` / `check-env.bat` environment repair scripts.
-2. LetterDance starts minimized in the **Windows System Tray**:
-   - **Left-click / Double-click tray icon**: Open the live **Settings** popup to tweak duration, rise distance, horizontal jitter, and rotation jitter (supports `Tab` navigation and `Esc` to close).
+1. Go to [GitHub Releases](../../releases) and download any of the three formats:
+   - **`LetterDance-v*-windows-x64-Setup.exe` (Recommended)**: Standard Windows installer (no admin required). Creates shortcuts, finishes cleanly, and automatically launches a ready-to-type **Playground & Settings** window so you can see animations immediately.
+   - **`LetterDance-v*-windows-x64.exe`**: Standalone single-file executable (zero dependencies, double-click to run).
+   - **`LetterDance-v*-windows-x64.zip`**: Portable green archive containing `letter_dance.exe` and optional diagnostics helpers.
+2. **Instant Experience & System Tray**:
+   - **First launch / Re-opening the shortcut**: Automatically brings up the **Settings & Typing Playground** window where you can test typing immediately.
+   - **Left-click / Double-click tray icon**: Open **Settings & Typing Playground** to preview typing or tweak duration, rise distance, horizontal jitter, and rotation jitter (`Tab` / `Esc` supported).
    - **Middle-click tray icon**: Quickly pause or resume typing animations.
-   - **Right-click tray icon**: Toggle animation, open **Settings**, open **Environment Diagnostics & Repair (`环境自检与修复…`)**, switch Performance Tier, open `config.toml`, toggle Launch at Startup, or exit.
+   - **Right-click tray icon**: Toggle animation, open **Settings & Typing Playground (`参数设置与试打体验…`)**, open **Status & Diagnostics (`运行状态与故障诊断…`)**, switch Performance Tier, open `config.toml`, toggle Launch at Startup, or exit.
    - **Global Hotkey**: Press `Ctrl + Alt + Shift + K` anytime to pause or resume.
 3. **Configuration**: Stored at `%APPDATA%\LetterDance\config.toml` by default (or place a `config.toml` next to `letter_dance.exe` for portable mode).
 
-### Environment Check & One-Click Install Script
+### Built-In 5-Stage Diagnostics (Optional Troubleshooting)
 
-If `letter_dance.exe` does not start or shows no typing animation on a new PC, use either method:
+No environment setup is required to use LetterDance. If animations do not appear inside a specific third-party app on your PC, right-click the tray icon -> **运行状态与故障诊断…** (`Status & Diagnostics`):
+- Shows real, verified pipeline counters: physical keys hooked -> locator events (vs. fullscreen/blacklist/no-caret blocks) -> animation batches -> Direct2D frames rendered.
+- One-click toggles for **remote desktop / screen-recording visibility** (`ToDesk` / `Sunlogin` / `RDP`), **mouse fallback for custom Canvas apps**, **fullscreen false-positive bypass**, and **Windows SmartScreen unblock**.
 
-1. **In-App Diagnostics (when tray icon is running)**:
-   Right-click the tray icon -> **环境自检与修复…** to inspect missing prerequisites (Windows build, VC++ x64 runtime, `Zone.Identifier` lock, `WH_KEYBOARD_LL` hook signal count, COM/UIA/Direct2D status, remote desktop/fullscreen detection, and Admin UIPI isolation). Click the action button to one-click install/fix supported items, or follow the step-by-step manual guide on the right.
-2. **Standalone Script (works even if the app cannot start yet)**:
-   - **From the extracted Release ZIP**: Double-click `check-env.bat`, or run in PowerShell:
-     ```powershell
-     # Interactive check & guided install/fix
-     powershell -ExecutionPolicy Bypass -File .\check-env.ps1
+### Troubleshooting (Special Cases)
 
-     # Auto-install/fix missing prerequisites (VC++ x64, unblock file, re-enable config)
-     powershell -ExecutionPolicy Bypass -File .\check-env.ps1 -Install
+- **Remote Desktop / ToDesk / Sunlogin**: By default, `WDA_EXCLUDEFROMCAPTURE` hides the overlay from remote streams while showing it on the PC's physical screen. Click **允许远程/录屏画面显示动效** in the diagnostics panel (or set `allow_screen_capture = true` in `config.toml`) to make it visible remotely too.
+- **Security software blocking keyboard hook**: Add `letter_dance.exe` to the trust/whitelist in Windows Security, 360, Huorong, or Defender if the diagnostic panel reports `0` physical keys while typing.
+- **Elevated / Admin windows**: If typing inside an "As Administrator" terminal/editor does nothing due to Windows UIPI, click **以管理员身份重启** inside the diagnostics panel.
 
-     # Read-only check without modifying anything
-     powershell -ExecutionPolicy Bypass -File .\check-env.ps1 -CheckOnly
-     ```
-   - **From a cloned repository**:
-     ```powershell
-     powershell -ExecutionPolicy Bypass -File .\scripts\check-env.ps1
-     ```
-   - **One-line PowerShell download & run (before or after downloading a Release)**:
-     ```powershell
-     irm https://raw.githubusercontent.com/huangjingquan20/LetterDance/master/scripts/check-env.ps1 -OutFile "$env:TEMP\check-env.ps1"; powershell -ExecutionPolicy Bypass -File "$env:TEMP\check-env.ps1"
-     ```
-
-### Troubleshooting (Launched With No Animation?)
-
-- **Exit old tray instance before "Run as Administrator"**: A single-instance mutex causes an elevated launch to exit silently if an older tray instance (often hidden under `^`) is already running. Use **环境自检与修复… -> 以管理员身份重启** or exit the old tray icon first.
-- **Test locally rather than via remote desktop**: `WDA_EXCLUDEFROMCAPTURE` hides the animation overlay from RDP, ToDesk, Sunlogin (向日葵), and screen-sharing streams while still showing it on the PC's local monitor.
-- **Security software blocking keyboard hook**: Add `letter_dance.exe` to the whitelist/trust zone in Windows Security, 360, Huorong, or Defender, and check hook key counts in **环境自检与修复…**.
-- **Subtle factory defaults**: Default animation parameters (`220ms`, `7.0px`) are intentionally subtle; click **设为清晰可见参数 (360ms/14px)** in **环境自检与修复…** or drag the sliders in **Settings**.
-
-### Build from Source
+### Build from Source (Developers Only — Regular Users Skip This Section)
 
 **Prerequisites**
 - Windows 10 / Windows 11 (x64)
@@ -117,56 +97,37 @@ Licensed under the [MIT License](LICENSE).
 ### 运行环境要求
 
 - **操作系统**：Windows 10（64 位，**1703 / Build 15063** 及以上；推荐 **2004 / Build 19041+**）或 Windows 11（64 位）
-- **显卡需求**：核显与 Direct2D 软件渲染均可流畅运行，无需独立显卡
-- **运行库**：新版 Release 已静态内置 C++ 运行库（`+crt-static`）；若运行 `v0.1.1` 等早期版本，请安装 [Visual C++ 2015–2022 (x64) 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe) 或运行下方自检安装脚本
+- **显卡需求**：系统内置图形输出或任意核显即可流畅运行，无需独立显卡
+- **零外部依赖**：安装包与发布程序均已静态内置全部运行库（`+crt-static`），**普通用户无需安装 VC++ 运行库、Rust 或 Visual Studio 等任何环境，安装后即可直接使用！**
 
 ### 使用方法
 
-1. 前往 [GitHub Releases](../../releases) 下载任一格式：
-   - **`LetterDance-v*-windows-x64.exe`**：独立单文件版（已静态内置运行库，下载后直接双击即可运行）；
-   - **`LetterDance-v*-windows-x64.zip`**：完整压缩包（内含 `letter_dance.exe` 以及 `check-env.ps1` / `check-env.bat` 环境检查与一键安装脚本）。
-2. 启动后程序将常驻在 **Windows 系统托盘** 中：
-   - **左键单击 / 双击托盘图标**：打开实时**参数设置**浮窗，可即时拖动滑块调节动画时长、上浮距离、水平微抖幅度与旋转角度（支持 `Tab` 切换焦点、`Esc` 关闭）。
+1. 前往 [GitHub Releases](../../releases) 下载任一版本：
+   - **`LetterDance-v*-windows-x64-Setup.exe`（推荐，安装即用）**：标准 Windows 安装程序（免管理员权限，支持创建桌面快捷方式与开机自启、支持 Windows 应用列表标准卸载），安装完成后会自动打开**「参数设置与试打体验」**窗口，无需配置环境直接打字就能看到效果！
+   - **`LetterDance-v*-windows-x64.exe`**：免安装绿色单文件版（同样零依赖，双击即用）。
+   - **`LetterDance-v*-windows-x64.zip`**：绿色便携压缩包（内含 `letter_dance.exe` 与可选诊断脚本）。
+2. **上手体验与托盘操作**：
+   - **首次启动或再次双击快捷方式**：会自动弹出**参数设置与试打体验**窗口，光标直接落在试打框内，敲几个字即可确认生效；关闭窗口后程序常驻桌面右下角系统托盘。
+   - **左键单击 / 双击托盘图标**：打开参数设置与试打体验窗，实时调节动画时长、上浮距离、水平微抖幅度与旋转角度（支持 `Tab` 切换焦点、`Esc` 关闭）。
    - **中键单击托盘图标**：快速暂停或恢复动效。
-   - **右键托盘图标**：打开完整菜单，可开关动效、打开**参数设置…**、打开**环境自检与修复…**、切换性能档位、打开 `config.toml` 配置文件、设置开机自启或退出程序。
+   - **右键托盘图标**：开关动效、打开**参数设置与试打体验…**、打开**运行状态与故障诊断…**、切换性能档位、打开 `config.toml`、设置开机自启或退出程序。
    - **全局快捷键**：随时按 `Ctrl + Alt + Shift + K` 一键暂停或恢复动效。
 3. **配置文件**：默认保存于 `%APPDATA%\LetterDance\config.toml`（若在 `letter_dance.exe` 同级目录放置 `config.toml`，将自动启用便携模式）。
 
-### 环境检查与一键安装脚本
+### 运行状态与 5 阶段真实诊断（可选排查）
 
-当程序在新电脑上无法启动、或启动后打字没有任何动效时，可使用以下两种方式排查与安装依赖：
+正常安装后即可直接使用，不需要安装任何运行库或脚本。若仅在个别第三方软件里没看到动效，可右键托盘图标 -> **运行状态与故障诊断…**：
+- 实时统计并核实 **物理按键捕获 -> 定位拦截判断 -> 光标坐标提取 -> 动画批次触发 -> Direct2D 桌面渲染** 5 阶段真实计数，不再“报喜不报忧”。
+- 支持一键开启**远程协助/录屏可见**（适配 ToDesk / 向日葵 / RDP 远程画面）、**无光标自绘软件鼠标兜底**、**解除全屏误判**与**解除下载安全锁定**。
 
-1. **软件内托盘右键自检（推荐）**：
-   右键点击系统托盘图标 -> **环境自检与修复…**，即可逐项查看缺失的运行条件（Windows 版本/架构、VC++ x64 运行库、下载安全锁定、全局键盘钩子按键计数、COM/UIA/Direct2D 就绪状态、远程桌面/全屏静默及管理员权限隔离）。支持点击下方按钮**一键安装或修复**；对系统策略或第三方安全软件等无法自动处理的项目，右侧也会给出具体的手动操作步骤。
-2. **独立检查与安装脚本（exe 完全打不开时也可运行）**：
-   - **Release 压缩包解压目录内**：直接双击 `check-env.bat`，或在 PowerShell 中运行：
-     ```powershell
-     # 交互式环境检查与引导安装/修复
-     powershell -ExecutionPolicy Bypass -File .\check-env.ps1
+（如需在打不开 exe 的极端系统上只读核对 Windows 内置组件，可运行压缩包内的 `check-env.bat` / `scripts/check-env.ps1`，普通用户无需运行此脚本。）
 
-     # 自动安装缺少的 VC++ x64 运行库、解除安全锁定并恢复暂停配置
-     powershell -ExecutionPolicy Bypass -File .\check-env.ps1 -Install
+### 常见问题说明
 
-     # 仅只读检查环境，不做任何修改
-     powershell -ExecutionPolicy Bypass -File .\check-env.ps1 -CheckOnly
-     ```
-   - **源码仓库目录内**：
-     ```powershell
-     powershell -ExecutionPolicy Bypass -File .\scripts\check-env.ps1
-     ```
-   - **在线一键下载并检查本机环境**（适合发给朋友直接运行）：
-     ```powershell
-     irm https://raw.githubusercontent.com/huangjingquan20/LetterDance/master/scripts/check-env.ps1 -OutFile "$env:TEMP\check-env.ps1"; powershell -ExecutionPolicy Bypass -File "$env:TEMP\check-env.ps1"
-     ```
+- **使用 ToDesk / 向日葵 / 远程桌面帮朋友查看没看到动效**：程序默认开启 `WDA_EXCLUDEFROMCAPTURE` 防截屏隔离，因此远程端画面里会隐身而本机实体屏幕可见；在**运行状态与故障诊断…**中点击**允许远程/录屏画面显示动效**（或在 `config.toml` 设置 `allow_screen_capture = true`）即可让远程端同步看到。
+- **部分游戏或高权限管理员窗口没动画**：如仅在以管理员身份运行的终端/编辑器里无动效，请在诊断窗点击**以管理员身份重启**；如被 360 / 火绒 / 电脑管家拦截全局键盘钩子，请将 `letter_dance.exe` 加入安全软件信任区。
 
-### 常见问题排查（启动了但没有动效？）
-
-- **先退出旧实例再“以管理员身份运行”**：若右下角托盘（含 `^` 折叠区）里已经运行着普通版实例，直接右键 `.exe` 点“以管理员身份运行”会因单实例互斥锁而静默退出。请改用托盘右键 **环境自检与修复… -> 以管理员身份重启**，或先退出旧图标再启动。
-- **在本地实体屏幕上测试，勿只看远程协助画面**：浮层启用了 `WDA_EXCLUDEFROMCAPTURE` 防重影/防截屏保护，通过 RDP 远程桌面、ToDesk、向日葵或屏幕共享看到的画面中浮层是隐形的，但被控电脑本机屏幕上正常可见。
-- **排查安全软件/反作弊拦截**：部分电脑上的 360、火绒、电脑管家、Defender 或网游反作弊会拦截全局键盘钩子 `WH_KEYBOARD_LL`（即便管理员运行也可能被拦）。请在 **环境自检与修复…** 中先确认在记事本敲字后“物理按键信号”计数是否增长，若为 `0` 请将 `letter_dance.exe` 加入安全软件信任区。
-- **出厂默认幅度较轻**：默认 `220ms / 7.0px` 非常轻微；可在 **环境自检与修复…** 中点击 **设为清晰可见参数 (360ms/14px)** 或左键托盘调大参数。
-
-### 从源码编译
+### 从源码编译（仅限开发者二次开发，普通用户无需查看或安装下列工具）
 
 **环境要求**
 - Windows 10 / Windows 11 (x64)

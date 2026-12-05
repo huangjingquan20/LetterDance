@@ -40,10 +40,12 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Shell::NIN_SELECT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, IsChild, IsDialogMessageW,
-    MsgWaitForMultipleObjects, PeekMessageW, PostQuitMessage, RegisterClassExW, TranslateMessage,
-    MSG, PM_REMOVE, QS_ALLINPUT, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MBUTTONUP, WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED,
+    AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
+    DispatchMessageW, FindWindowW, GetMessageW, GetWindowThreadProcessId, IsChild,
+    IsDialogMessageW, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, TranslateMessage, MSG, MSGFLT_ALLOW, PM_REMOVE, QS_ALLINPUT, WM_COMMAND,
+    WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MBUTTONUP,
+    WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 use animator::Animator;
@@ -55,9 +57,9 @@ use overlay::OverlayRenderer;
 use settings_ui::{open_or_focus_settings, SettingsWindowManager};
 use tray::{
     open_config_file, TrayManager, CMD_EXIT, CMD_OPEN_CONFIG, CMD_OPEN_ENV_CHECK,
-    CMD_OPEN_SETTINGS, CMD_RELOAD_CONFIG, CMD_SYNC_UI_STATE, CMD_TIER_BALANCED, CMD_TIER_ECO,
-    CMD_TIER_HIGH, CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_ENABLED, HOTKEY_TOGGLE_ID, WM_APP_TRAY,
-    WM_APP_WAKE,
+    CMD_OPEN_PLAYGROUND, CMD_OPEN_SETTINGS, CMD_RELOAD_CONFIG, CMD_SYNC_UI_STATE,
+    CMD_TIER_BALANCED, CMD_TIER_ECO, CMD_TIER_HIGH, CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_ENABLED,
+    HOTKEY_TOGGLE_ID, WM_APP_ACTIVATE_UI, WM_APP_TRAY, WM_APP_WAKE,
 };
 use win_raii::{current_module_instance, OwnedHandle, OwnedWindow};
 
@@ -109,13 +111,18 @@ impl AppContext {
     }
 
     fn sync_ui_from_memory(&mut self) {
-        let enabled = self
-            .config
-            .read()
-            .expect("config lock poisoned")
-            .enabled;
+        let (enabled, allow_capture) = {
+            let guard = self.config.read().expect("config lock poisoned");
+            (guard.enabled, guard.allow_screen_capture)
+        };
         self.enabled_flag.store(enabled, Ordering::Release);
+        let desired_excl = !allow_capture;
+        if self.capture_excluded != desired_excl {
+            let _ = self.overlay.set_capture_excluded(desired_excl);
+            self.capture_excluded = self.overlay.is_capture_excluded();
+        }
         self.settings.sync_from_config();
+        self.env_check.sync_capture_excluded(self.capture_excluded);
         self.env_check.sync_from_config();
         if !enabled {
             self.animator = Animator::new();
@@ -127,18 +134,24 @@ impl AppContext {
     }
 
     fn reload_config(&mut self) {
-        let (fresh, path) = Config::load_or_create();
+        let (fresh, path, _) = Config::load_or_create_with_status();
         self.config_path = path.clone();
         self.settings.update_config_path(path.clone());
         self.env_check.update_config_path(path);
         let enabled = fresh.enabled;
+        let desired_excl = !fresh.allow_screen_capture;
         {
             let mut guard = self.config.write().expect("config lock poisoned");
             *guard = fresh;
         }
         self.enabled_flag.store(enabled, Ordering::Release);
+        if self.capture_excluded != desired_excl {
+            let _ = self.overlay.set_capture_excluded(desired_excl);
+            self.capture_excluded = self.overlay.is_capture_excluded();
+        }
         self.overlay.clear_font_cache();
         self.settings.sync_from_config();
+        self.env_check.sync_capture_excluded(self.capture_excluded);
         self.env_check.sync_from_config();
         if !enabled {
             self.animator = Animator::new();
@@ -152,6 +165,34 @@ impl AppContext {
 
 thread_local! {
     static APP_CTX: RefCell<Option<Rc<RefCell<AppContext>>>> = const { RefCell::new(None) };
+}
+
+fn has_welcome_arg<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter().skip(1).any(|a| a.as_ref() == "--welcome")
+}
+
+/// 当用户重复双击 `.exe` 或快捷方式时，唤醒已运行的后台实例弹出试打体验窗，避免看似“无反应”。
+fn notify_existing_instance_to_show_ui() {
+    // SAFETY: 按固定控制窗口类查找当前会话内已启动的 LetterDance 主控窗口。
+    let Ok(existing) = (unsafe { FindWindowW(CONTROL_CLASS_NAME, None) }) else {
+        return;
+    };
+    if existing.0.is_null() {
+        return;
+    }
+    let mut pid: u32 = 0;
+    // SAFETY: 查询已有实例 PID 并授予其置前焦点权限后发送自定义唤醒消息。
+    unsafe {
+        GetWindowThreadProcessId(existing, Some(&mut pid));
+        if pid != 0 {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+        let _ = PostMessageW(existing, WM_APP_ACTIVATE_UI, WPARAM(0), LPARAM(0));
+    }
 }
 
 fn parse_wait_pid_arg<I, S>(args: I) -> Option<u32>
@@ -247,15 +288,21 @@ fn main() {
         }
     }
 
-    // 2. 单实例互斥锁保护；若带 `--wait-pid`（提权重启移交），短暂等待旧实例退出释放锁。
+    // 2. 单实例互斥锁保护；若带 `--wait-pid`（提权重启移交），短暂等待旧实例退出释放锁；
+    //    若为普通重复双击启动，则唤醒已运行的后台实例弹出试打体验窗后再退出。
     let wait_handoff = parse_wait_pid_arg(std::env::args()).is_some();
+    let welcome_requested = has_welcome_arg(std::env::args());
     let Some(_single_instance) = acquire_single_instance_mutex(wait_handoff) else {
+        if !wait_handoff {
+            notify_existing_instance_to_show_ui();
+        }
         return;
     };
 
-    // 3. 加载或生成本地 `config.toml`。
-    let (initial_cfg, config_path) = Config::load_or_create();
+    // 3. 加载或生成本地 `config.toml`，并判断是否首次运行。
+    let (initial_cfg, config_path, is_first_run) = Config::load_or_create_with_status();
     let initial_enabled = initial_cfg.enabled;
+    let initial_exclude_capture = !initial_cfg.allow_screen_capture;
     let enabled_flag = Arc::new(AtomicBool::new(initial_enabled));
     let shared_cfg = Arc::new(RwLock::new(initial_cfg));
 
@@ -273,7 +320,7 @@ fn main() {
         let _ = RegisterClassExW(&wc);
     }
 
-    // SAFETY: 创建不可见的控制消息窗口（不调用 `ShowWindow`），由 `OwnedWindow` RAII 释放。
+    // SAFETY: 创建不可见的控制消息窗口（不调用 `ShowWindow`），并放行同会话重开唤醒消息 `WM_APP_ACTIVATE_UI`。
     let control_hwnd = match unsafe {
         CreateWindowExW(
             Default::default(),
@@ -290,12 +337,17 @@ fn main() {
             None,
         )
     } {
-        Ok(h) => OwnedWindow(h),
+        Ok(h) => {
+            let _ = unsafe {
+                ChangeWindowMessageFilterEx(h, WM_APP_ACTIVATE_UI, MSGFLT_ALLOW, None)
+            };
+            OwnedWindow(h)
+        }
         Err(_) => return,
     };
 
     // 5. 初始化 Direct2D 透明浮层与 Win32 系统托盘。
-    let overlay = match OverlayRenderer::new() {
+    let overlay = match OverlayRenderer::new_with_capture_exclusion(initial_exclude_capture) {
         Ok(o) => o,
         Err(_) => return,
     };
@@ -353,6 +405,19 @@ fn main() {
             return;
         }
     };
+
+    // 6.5 首次启动或安装包启动 (`--welcome`) 时，直接弹出内置试打体验窗，让用户立即可见可用。
+    if is_first_run || welcome_requested {
+        let (cfg, path, ctrl_hwnd) = {
+            let state = ctx.borrow();
+            (
+                Arc::clone(&state.config),
+                state.config_path.clone(),
+                state.control_hwnd,
+            )
+        };
+        open_or_focus_settings(cfg, path, ctrl_hwnd, true);
+    }
 
     // 7. 运行双态（0% 空闲 CPU）主事件与动画循环。
     run_main_event_loop(&ctx, &cmd_rx);
@@ -488,11 +553,26 @@ fn dispatch_menu_command(rc: &Rc<RefCell<AppContext>>, cmd_id: u16) -> bool {
         CMD_TOGGLE_ENABLED => rc.borrow_mut().toggle_enabled(),
         CMD_OPEN_SETTINGS => {
             // 先释放 `AppContext` 借用后再创建/置前设置窗口，防止 `WM_ACTIVATE`/`WM_KILLFOCUS` 同步回流触发 `RefCell` 重入崩溃。
-            let (cfg, path) = {
+            let (cfg, path, ctrl_hwnd) = {
                 let state = rc.borrow();
-                (Arc::clone(&state.config), state.config_path.clone())
+                (
+                    Arc::clone(&state.config),
+                    state.config_path.clone(),
+                    state.control_hwnd,
+                )
             };
-            open_or_focus_settings(cfg, path);
+            open_or_focus_settings(cfg, path, ctrl_hwnd, false);
+        }
+        CMD_OPEN_PLAYGROUND => {
+            let (cfg, path, ctrl_hwnd) = {
+                let state = rc.borrow();
+                (
+                    Arc::clone(&state.config),
+                    state.config_path.clone(),
+                    state.control_hwnd,
+                )
+            };
+            open_or_focus_settings(cfg, path, ctrl_hwnd, true);
         }
         CMD_OPEN_ENV_CHECK => {
             // 同理先释放 `AppContext` 借用，避免自检窗口创建消息同步回流触发 `RefCell` 重入。
@@ -568,11 +648,15 @@ unsafe extern "system" fn control_wnd_proc(
                     || mouse_msg == NIN_SELECT
                     || mouse_msg == NIN_KEYSELECT_MSG
                 {
-                    let (cfg, path) = {
+                    let (cfg, path, ctrl_hwnd) = {
                         let state = rc.borrow();
-                        (Arc::clone(&state.config), state.config_path.clone())
+                        (
+                            Arc::clone(&state.config),
+                            state.config_path.clone(),
+                            state.control_hwnd,
+                        )
                     };
-                    open_or_focus_settings(cfg, path);
+                    open_or_focus_settings(cfg, path, ctrl_hwnd, false);
                     handled = true;
                 } else if mouse_msg == WM_MBUTTONUP {
                     rc.borrow_mut().toggle_enabled();
@@ -601,6 +685,18 @@ unsafe extern "system" fn control_wnd_proc(
             WM_COMMAND => {
                 let cmd_id = (wparam.0 & 0xFFFF) as u16;
                 handled = dispatch_menu_command(&rc, cmd_id);
+            }
+            WM_APP_ACTIVATE_UI => {
+                let (cfg, path, ctrl_hwnd) = {
+                    let state = rc.borrow();
+                    (
+                        Arc::clone(&state.config),
+                        state.config_path.clone(),
+                        state.control_hwnd,
+                    )
+                };
+                open_or_focus_settings(cfg, path, ctrl_hwnd, true);
+                handled = true;
             }
             WM_APP_WAKE => {
                 handled = true;
@@ -642,6 +738,8 @@ mod tests {
             parse_wait_pid_arg(["letter_dance.exe", "--wait-pid", "not-a-pid"]),
             None
         );
+        assert!(!has_welcome_arg(["letter_dance.exe"]));
+        assert!(has_welcome_arg(["letter_dance.exe", "--welcome"]));
     }
 
     #[test]

@@ -11,8 +11,8 @@
 //!    - **兜底**：若抓屏不可用但明确知道单字符与光标位置，则回退为干净 DirectWrite 上浮。
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -69,6 +69,28 @@ static LOCATOR_COM_READY: AtomicBool = AtomicBool::new(false);
 static LOCATOR_UIA_READY: AtomicBool = AtomicBool::new(false);
 static LOCATOR_INIT_FINISHED: AtomicBool = AtomicBool::new(false);
 
+static LOCATOR_EVENTS_RECEIVED: AtomicU64 = AtomicU64::new(0);
+static LOCATOR_BLOCKED_FULLSCREEN: AtomicU64 = AtomicU64::new(0);
+static LOCATOR_BLOCKED_BLACKLIST: AtomicU64 = AtomicU64::new(0);
+static LOCATOR_BLOCKED_PASSWORD: AtomicU64 = AtomicU64::new(0);
+static LOCATOR_NO_CARET_COUNT: AtomicU64 = AtomicU64::new(0);
+static LOCATOR_BATCHES_EMITTED: AtomicU64 = AtomicU64::new(0);
+static PLAYGROUND_EDIT_HWND: AtomicIsize = AtomicIsize::new(0);
+static LAST_ACTIVITY: Mutex<(Option<String>, &'static str)> = Mutex::new((None, "等待输入"));
+
+/// 后台定位与拦截流水线实测诊断快照（仅统计计数与静态描述，绝不记录输入文本）。
+#[derive(Debug, Clone, Default)]
+pub struct PipelineSnapshot {
+    pub events_received: u64,
+    pub blocked_fullscreen: u64,
+    pub blocked_blacklist: u64,
+    pub blocked_password: u64,
+    pub locate_no_caret: u64,
+    pub batches_emitted: u64,
+    pub last_target_process: Option<String>,
+    pub last_outcome_reason: &'static str,
+}
+
 /// 定位后台线程是否已完成初始化探测。
 pub fn is_locator_init_finished() -> bool {
     LOCATOR_INIT_FINISHED.load(Ordering::Acquire)
@@ -82,6 +104,36 @@ pub fn is_com_ready() -> bool {
 /// 定位后台线程的 UI Automation (`CUIAutomation`) 实例是否创建成功。
 pub fn is_uia_ready() -> bool {
     LOCATOR_UIA_READY.load(Ordering::Acquire)
+}
+
+/// 注册或清除「设置与试打体验窗」内测试输入框的控件句柄；当焦点位于该句柄时豁免自进程屏蔽。
+pub fn set_playground_edit_hwnd(hwnd_raw: isize) {
+    PLAYGROUND_EDIT_HWND.store(hwnd_raw, Ordering::Release);
+}
+
+/// 返回后台定位流水线各阶段真实计数与最近一次活动状态。
+pub fn pipeline_diagnostics_snapshot() -> PipelineSnapshot {
+    let (last_target_process, last_outcome_reason) = LAST_ACTIVITY
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or((None, "诊断状态读取繁忙"));
+    PipelineSnapshot {
+        events_received: LOCATOR_EVENTS_RECEIVED.load(Ordering::Relaxed),
+        blocked_fullscreen: LOCATOR_BLOCKED_FULLSCREEN.load(Ordering::Relaxed),
+        blocked_blacklist: LOCATOR_BLOCKED_BLACKLIST.load(Ordering::Relaxed),
+        blocked_password: LOCATOR_BLOCKED_PASSWORD.load(Ordering::Relaxed),
+        locate_no_caret: LOCATOR_NO_CARET_COUNT.load(Ordering::Relaxed),
+        batches_emitted: LOCATOR_BATCHES_EMITTED.load(Ordering::Relaxed),
+        last_target_process,
+        last_outcome_reason,
+    }
+}
+
+#[inline]
+fn record_activity(proc_name: Option<String>, reason: &'static str) {
+    if let Ok(mut guard) = LAST_ACTIVITY.lock() {
+        *guard = (proc_name, reason);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,10 +181,25 @@ pub(crate) struct CaretRect {
     line_height: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockKind {
+    Blacklist,
+    Fullscreen,
+}
+
+#[derive(Debug, Clone)]
+enum WindowBlockStatus {
+    Allowed { target_proc: Option<String> },
+    SelfIgnored,
+    BlockedBlacklist { target_proc: Option<String> },
+    BlockedFullscreen { target_proc: Option<String> },
+}
+
 struct ProcessCheckCache {
     hwnd: isize,
     checked_at: Instant,
-    blocked: bool,
+    block_kind: Option<BlockKind>,
+    exe_name: Option<String>,
 }
 
 struct FocusSession {
@@ -265,10 +332,42 @@ fn locator_thread_loop(
             continue;
         }
 
-        if is_window_blocked(fg_hwnd, self_pid, &cfg, &mut proc_cache) {
-            session = None;
-            continue;
-        }
+        let target_proc = match inspect_window_block(
+            fg_hwnd,
+            first_ev.fg_tid,
+            self_pid,
+            &cfg,
+            &mut proc_cache,
+        ) {
+            WindowBlockStatus::SelfIgnored => {
+                session = None;
+                continue;
+            }
+            WindowBlockStatus::BlockedBlacklist { target_proc } => {
+                if first_ev.payload != KeyPayload::Cancel {
+                    LOCATOR_EVENTS_RECEIVED.fetch_add(1, Ordering::Relaxed);
+                    LOCATOR_BLOCKED_BLACKLIST.fetch_add(1, Ordering::Relaxed);
+                    record_activity(target_proc, "前台软件位于黑名单");
+                }
+                session = None;
+                continue;
+            }
+            WindowBlockStatus::BlockedFullscreen { target_proc } => {
+                if first_ev.payload != KeyPayload::Cancel {
+                    LOCATOR_EVENTS_RECEIVED.fetch_add(1, Ordering::Relaxed);
+                    LOCATOR_BLOCKED_FULLSCREEN.fetch_add(1, Ordering::Relaxed);
+                    record_activity(target_proc, "被全屏自动静默拦截");
+                }
+                session = None;
+                continue;
+            }
+            WindowBlockStatus::Allowed { target_proc } => {
+                if first_ev.payload != KeyPayload::Cancel {
+                    LOCATOR_EVENTS_RECEIVED.fetch_add(1, Ordering::Relaxed);
+                }
+                target_proc
+            }
+        };
 
         // 收到 Cancel（退格、删除、导航键、快捷键）：立即撤销所有活跃遮罩并重置基线
         if first_ev.payload == KeyPayload::Cancel {
@@ -362,8 +461,11 @@ fn locator_thread_loop(
                 pre_key_strip.as_ref(),
                 attempt,
                 is_final_attempt,
+                target_proc.as_deref(),
             ) {
                 ProbeOutcome::Emit(cmd) => {
+                    LOCATOR_BATCHES_EMITTED.fetch_add(1, Ordering::Relaxed);
+                    record_activity(target_proc.clone(), "已成功触发打字动效");
                     send_cmd(&cmd_tx, cmd, wake_hwnd_raw, wake_msg);
                     emitted = true;
                     break;
@@ -905,6 +1007,7 @@ fn try_build_overlay_command(
     pre_key_strip: Option<&PreeditBaseline>,
     attempt: usize,
     is_final_attempt: bool,
+    target_proc: Option<&str>,
 ) -> ProbeOutcome {
     let focused_elem = uia
         .as_ref()
@@ -921,6 +1024,8 @@ fn try_build_overlay_command(
     let is_password =
         check_is_password_field(focused_elem.as_ref(), fg_hwnd, has_gui.then_some(&gui_info));
     if is_password && cfg.password_mask_mode != PasswordMaskMode::Bullet {
+        LOCATOR_BLOCKED_PASSWORD.fetch_add(1, Ordering::Relaxed);
+        record_activity(target_proc.map(str::to_string), "密码框隐私保护跳过");
         return ProbeOutcome::DoneNoOp;
     }
 
@@ -1672,6 +1777,10 @@ fn try_build_overlay_command(
         curr_caret,
         cfg.fallback_to_mouse,
     ) {
+        if is_final_attempt && curr_caret.is_none() && !uia_text_unchanged_pending && is_char_payload {
+            LOCATOR_NO_CARET_COUNT.fetch_add(1, Ordering::Relaxed);
+            record_activity(target_proc.map(str::to_string), "目标软件未提供标准光标坐标");
+        }
         return if is_final_attempt {
             ProbeOutcome::DoneNoOp
         } else {
@@ -1836,6 +1945,10 @@ fn try_build_overlay_command(
         }
     }
 
+    if is_final_attempt && curr_caret.is_none() && !uia_text_unchanged_pending {
+        LOCATOR_NO_CARET_COUNT.fetch_add(1, Ordering::Relaxed);
+        record_activity(target_proc.map(str::to_string), "目标软件未提供标准光标坐标");
+    }
     ProbeOutcome::DoneNoOp
 }
 
@@ -2590,43 +2703,95 @@ fn try_uia_single_line_box_fallback(elem: &IUIAutomationElement) -> Option<Caret
     None
 }
 
-fn is_window_blocked(
+fn is_playground_focused(fg_tid: u32) -> bool {
+    let playground_raw = PLAYGROUND_EDIT_HWND.load(Ordering::Acquire);
+    if playground_raw == 0 {
+        return false;
+    }
+    let mut gi = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: 读取当前/前台线程 GUI 焦点控件句柄，用于判断是否正在使用内置试打体验框。
+    if unsafe { GetGUIThreadInfo(fg_tid, &mut gi) }.is_ok() {
+        gi.hwndFocus.0 as isize == playground_raw
+    } else {
+        false
+    }
+}
+
+fn inspect_window_block(
     fg_hwnd: HWND,
+    fg_tid: u32,
     self_pid: u32,
     cfg: &Config,
     cache: &mut Option<ProcessCheckCache>,
-) -> bool {
-    let hwnd_key = fg_hwnd.0 as isize;
-    if let Some(c) = cache.as_ref() {
-        if c.hwnd == hwnd_key && c.checked_at.elapsed() < Duration::from_millis(400) {
-            return c.blocked;
-        }
-    }
-
+) -> WindowBlockStatus {
     let mut pid: u32 = 0;
-    // SAFETY: 查询窗口所属 PID。
+    // SAFETY: 查询窗口所属 PID；若为自进程窗口则绕过缓存即时核对试打体验框焦点，
+    // 防止在设置滑块与试打框之间切换时误判。
     unsafe {
         GetWindowThreadProcessId(fg_hwnd, Some(&mut pid));
     }
+    if pid == 0 {
+        return WindowBlockStatus::SelfIgnored;
+    }
+    if pid == self_pid {
+        if is_playground_focused(fg_tid) {
+            return WindowBlockStatus::Allowed {
+                target_proc: Some("letter_dance.exe (内置试打框)".to_string()),
+            };
+        }
+        return WindowBlockStatus::SelfIgnored;
+    }
 
-    let mut blocked = pid == 0 || pid == self_pid;
-    if !blocked {
-        if let Some(exe) = query_process_name_lower(pid) {
-            if cfg.is_process_blacklisted(&exe) {
-                blocked = true;
-            }
+    let hwnd_key = fg_hwnd.0 as isize;
+    if let Some(c) = cache.as_ref() {
+        if c.hwnd == hwnd_key && c.checked_at.elapsed() < Duration::from_millis(400) {
+            return match c.block_kind {
+                None => WindowBlockStatus::Allowed {
+                    target_proc: c.exe_name.clone(),
+                },
+                Some(BlockKind::Blacklist) => WindowBlockStatus::BlockedBlacklist {
+                    target_proc: c.exe_name.clone(),
+                },
+                Some(BlockKind::Fullscreen) => WindowBlockStatus::BlockedFullscreen {
+                    target_proc: c.exe_name.clone(),
+                },
+            };
         }
     }
-    if !blocked && cfg.auto_disable_fullscreen && is_window_fullscreen(fg_hwnd) {
-        blocked = true;
-    }
+
+    let exe_name = query_process_name_lower(pid);
+    let block_kind = if exe_name
+        .as_deref()
+        .is_some_and(|exe| cfg.is_process_blacklisted(exe))
+    {
+        Some(BlockKind::Blacklist)
+    } else if cfg.auto_disable_fullscreen && is_window_fullscreen(fg_hwnd) {
+        Some(BlockKind::Fullscreen)
+    } else {
+        None
+    };
 
     *cache = Some(ProcessCheckCache {
         hwnd: hwnd_key,
         checked_at: Instant::now(),
-        blocked,
+        block_kind,
+        exe_name: exe_name.clone(),
     });
-    blocked
+
+    match block_kind {
+        None => WindowBlockStatus::Allowed {
+            target_proc: exe_name,
+        },
+        Some(BlockKind::Blacklist) => WindowBlockStatus::BlockedBlacklist {
+            target_proc: exe_name,
+        },
+        Some(BlockKind::Fullscreen) => WindowBlockStatus::BlockedFullscreen {
+            target_proc: exe_name,
+        },
+    }
 }
 
 fn query_process_name_lower(pid: u32) -> Option<String> {
@@ -3643,5 +3808,18 @@ mod bug_proofs {
             barrier.is_none(),
             "检测到分词撇号被 Shift 剥离使行内左缩时，必须解除旧光标屏障以免误杀首个英文字母"
         );
+    }
+
+    #[test]
+    fn playground_hwnd_registration_and_pipeline_snapshot_roundtrip() {
+        set_playground_edit_hwnd(0x1234);
+        assert_eq!(PLAYGROUND_EDIT_HWND.load(Ordering::Acquire), 0x1234);
+        set_playground_edit_hwnd(0);
+        assert_eq!(PLAYGROUND_EDIT_HWND.load(Ordering::Acquire), 0);
+
+        record_activity(Some("notepad.exe".to_string()), "测试流水线状态");
+        let snap = pipeline_diagnostics_snapshot();
+        assert_eq!(snap.last_target_process.as_deref(), Some("notepad.exe"));
+        assert_eq!(snap.last_outcome_reason, "测试流水线状态");
     }
 }

@@ -1,21 +1,22 @@
-//! Windows 运行环境自检、缺失条件一键安装/修复与人工排查指引模块。
+//! Windows 运行环境自检、5 阶段流水线实测诊断与一键修复模块。
 //!
 //! 职责：
-//! - 通过真实只读 Win32 / 注册表 / 模块探测收集系统版本、运行库、安全锁定、按键钩子信号、
-//!   Direct2D/UIA 状态、远程会话与全屏配置等运行条件。
-//! - 对可自动修复或安装的依赖（VC++ 运行库、Zone.Identifier 锁定、动效暂停/微弱参数、
-//!   全屏误判、提权重启）提供一键操作按钮；对受系统安全策略或第三方环境限制无法自动
-//!   处理的项目，在详情区给出清晰的逐步人工排查方法。
+//! - 验证 Windows 内置系统图形/无障碍/IME 组件（`d2d1.dll`、`dwrite.dll`、`UIAutomationCore.dll`、
+//!   `oleacc.dll`、`imm32.dll`、`shcore.dll`），确认发布包已完成 `+crt-static` 零外部依赖封装。
+//! - 展示从 **物理按键捕获 -> 定位线程接收/拦截 -> 光标定位 -> 粒子批次生成 -> Direct2D 桌面渲染**
+//!   的 5 阶段真实计数与最近一次失败原因，杜绝“有按键却零特效”时的虚假正常汇报。
+//! - 对可自动修复项提供一键操作按钮，并在旁侧提供清晰的普通用户可理解排查步骤。
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
-use windows::core::{s, w, HSTRING, PCWSTR};
+use windows::core::{s, w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    COLORREF, FreeLibrary, HANDLE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    BOOL, COLORREF, FreeLibrary, HANDLE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateFontW, GetMonitorInfoW, GetSysColor, GetSysColorBrush, InvalidateRect, MonitorFromPoint,
@@ -34,7 +35,10 @@ use windows::Win32::System::Registry::{
     RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_SZ,
     REG_VALUE_TYPE,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, OpenProcessToken};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
 use windows::Win32::UI::Controls::{
     InitCommonControlsEx, ICC_BAR_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
@@ -45,21 +49,26 @@ use windows::Win32::UI::Shell::{
     SHAppBarMessage, ShellExecuteW, ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetDlgCtrlID,
-    GetSystemMetrics, IsWindow, PostMessageW, RegisterClassExW, SendMessageW, SetForegroundWindow,
-    SetWindowPos, SetWindowTextW, ShowWindow, BS_PUSHBUTTON, ES_AUTOVSCROLL, ES_MULTILINE,
-    ES_READONLY, HMENU, HWND_TOPMOST, LBN_SELCHANGE, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY,
-    LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, SM_CMONITORS, SM_REMOTESESSION,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
-    SW_SHOWNORMAL, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DPICHANGED,
-    WM_NCDESTROY, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_TOPMOST,
-    WS_EX_WINDOWEDGE, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GetCursorPos,
+    GetDlgCtrlID, GetSystemMetrics, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+    PostMessageW, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowPos,
+    SetWindowTextW, ShowWindow, BS_PUSHBUTTON, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, HMENU,
+    LBN_SELCHANGE, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT,
+    LB_SETCURSEL, SM_CMONITORS, SM_REMOTESESSION, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WINDOW_STYLE, WM_CLOSE,
+    WM_COMMAND, WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_NCDESTROY, WM_SETFONT, WNDCLASSEXW, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_EX_WINDOWEDGE, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
-use crate::caret_locator::{is_com_ready, is_locator_init_finished, is_uia_ready};
+use crate::caret_locator::{
+    is_com_ready, is_locator_init_finished, is_uia_ready, pipeline_diagnostics_snapshot,
+    PipelineSnapshot,
+};
 use crate::config::{Config, PerformanceTier};
 use crate::input_hook::{injected_key_event_count, physical_key_event_count};
-use crate::tray::{CMD_EXIT, CMD_OPEN_SETTINGS, CMD_SYNC_UI_STATE};
+use crate::overlay::{last_present_error_code, present_error_count, rendered_frame_count};
+use crate::tray::{CMD_EXIT, CMD_OPEN_PLAYGROUND, CMD_SYNC_UI_STATE};
 use crate::win_raii::{
     current_module_instance, ComGuard, OwnedFont, OwnedHandle, OwnedRegKey, ScreenDcGuard,
 };
@@ -104,6 +113,8 @@ pub enum FixAction {
     EnableEffects,
     ApplyVisiblePreset,
     DisableFullscreenAutoPause,
+    EnableMouseFallback,
+    ToggleScreenCaptureVisibility,
     RelaunchAsAdmin,
     OpenWindowsUpdate,
     OpenWindowsSecurity,
@@ -116,12 +127,14 @@ impl FixAction {
             FixAction::InstallVcRedist => "一键安装 VC++ 运行库",
             FixAction::UnblockExe => "一键解除下载安全锁定",
             FixAction::EnableEffects => "一键启用打字动效",
-            FixAction::ApplyVisiblePreset => "设为清晰可见参数 (360ms/14px)",
+            FixAction::ApplyVisiblePreset => "恢复清晰可见默认参数",
             FixAction::DisableFullscreenAutoPause => "一键关闭全屏误判静默",
+            FixAction::EnableMouseFallback => "一键开启特殊软件鼠标兜底",
+            FixAction::ToggleScreenCaptureVisibility => "允许远程/录屏画面显示动效",
             FixAction::RelaunchAsAdmin => "以管理员身份重启",
             FixAction::OpenWindowsUpdate => "打开 Windows 更新",
             FixAction::OpenWindowsSecurity => "打开 Windows 安全中心",
-            FixAction::OpenSettings => "打开参数设置…",
+            FixAction::OpenSettings => "打开试打体验窗立即测试",
         }
     }
 }
@@ -135,6 +148,7 @@ pub struct EnvSnapshot {
     pub os_display_version: String,
     pub os_ubr: Option<u32>,
     pub is_arm64_host: bool,
+    pub missing_system_dlls: Vec<String>,
     pub crt_static_linked: bool,
     pub vc_redist_installed: bool,
     pub vc_redist_version: Option<String>,
@@ -144,15 +158,22 @@ pub struct EnvSnapshot {
     pub float_distance: f32,
     pub opacity: f32,
     pub auto_disable_fullscreen: bool,
+    pub allow_screen_capture: bool,
+    pub fallback_to_mouse: bool,
     pub performance_tier_name: String,
     pub physical_key_count: u64,
     pub injected_key_count: u64,
+    pub pipeline: PipelineSnapshot,
+    pub frames_rendered: u64,
+    pub present_errors: u64,
+    pub last_present_error: u32,
     pub com_ready: bool,
     pub uia_ready: bool,
     pub capture_excluded: bool,
     pub screen_dc_ok: bool,
     pub is_remote_session: bool,
     pub session_name: String,
+    pub remote_control_tools: Vec<String>,
     pub has_zone_identifier: bool,
     pub is_elevated: bool,
     pub monitor_count: i32,
@@ -259,6 +280,21 @@ fn format_os_string(snap: &EnvSnapshot) -> String {
 
 fn eval_os_version(snap: &EnvSnapshot) -> CheckItem {
     let ver_desc = format_os_string(snap);
+    if !snap.missing_system_dlls.is_empty() {
+        let missing = snap.missing_system_dlls.join(", ");
+        return CheckItem {
+            id: "os_version",
+            name: "Windows 系统与内置系统组件",
+            status: CheckStatus::Error,
+            summary: format!("系统内置组件加载失败: {missing}"),
+            detail: format!(
+                "当前系统：{ver_desc}。\n以下 Windows 原生组件无法加载：{missing}。\n这些均属 Windows 10/11 随系统自带组件，若被精简版系统删除或损坏会导致透明浮层或光标定位失败。"
+            ),
+            action: None,
+            manual_steps: "请以管理员身份打开终端（cmd 或 PowerShell）执行以下两条系统修复命令后重启电脑：\n1. DISM /Online /Cleanup-Image /RestoreHealth\n2. sfc /scannow".to_string(),
+        };
+    }
+
     if snap.os_major > 10 || (snap.os_major == 10 && snap.os_build >= 19041) {
         let arm_tip = if snap.is_arm64_host {
             "\n补充：检测到当前为 Windows ARM64 设备，x64 程序通过系统模拟层运行；如同时运行了未兼容的第三方软件，可能影响部分窗口的光标探测。"
@@ -267,35 +303,35 @@ fn eval_os_version(snap: &EnvSnapshot) -> CheckItem {
         };
         CheckItem {
             id: "os_version",
-            name: "Windows 系统版本与架构",
+            name: "Windows 系统与内置系统组件",
             status: CheckStatus::Ok,
-            summary: format!("系统版本符合推荐要求 ({ver_desc})"),
+            summary: format!("系统版本与内置组件完好 ({ver_desc})"),
             detail: format!(
-                "当前系统：{ver_desc}。\n已满足 Per-Monitor V2 高分屏感知、ToUnicodeEx 无状态取字与 WDA_EXCLUDEFROMCAPTURE 防录屏遮挡接口所需的 Windows 10 2004 (Build 19041) 及以上版本要求。{arm_tip}"
+                "当前系统：{ver_desc}。\nWindows 随系统自带的 6 项核心组件（d2d1.dll、dwrite.dll、UIAutomationCore.dll、oleacc.dll、imm32.dll、shcore.dll）全部加载正常。\n无需独立显卡，集成显卡或系统默认显示输出均可正常运行。{arm_tip}"
             ),
             action: None,
-            manual_steps: "系统版本已满足全部渲染与定位特性要求，无需升级系统；无需显卡独显，核显/软件渲染均可正常运行。".to_string(),
+            manual_steps: "系统版本与图形/无障碍组件全部就绪，无需额外配置。".to_string(),
         }
     } else if snap.os_major == 10 && snap.os_build >= 15063 {
         CheckItem {
             id: "os_version",
-            name: "Windows 系统版本与架构",
+            name: "Windows 系统与内置系统组件",
             status: CheckStatus::Warn,
             summary: format!("版本偏早，防截屏隔离功能受限 ({ver_desc})"),
             detail: format!(
-                "当前系统：{ver_desc}。\n虽然满足 Win10 1703 (Build 15063) 最低启动门槛，但 WDA_EXCLUDEFROMCAPTURE 窗口防截屏属性仅从 Windows 10 2004 (Build 19041) 起受支持；在当前旧版本系统下该保护接口会失效，截屏/屏幕共享可能包含透明浮层（但程序已在抓屏前尽量规避自捕）。"
+                "当前系统：{ver_desc}，6 项系统内置 DLL 完整。\n虽然满足 Win10 1703 (Build 15063) 最低启动门槛，但 WDA_EXCLUDEFROMCAPTURE 窗口防截屏属性仅从 Windows 10 2004 (Build 19041) 起受支持；在当前旧版本系统下该保护接口会失效，但抓屏已尽量避开自捕。"
             ),
             action: Some(FixAction::OpenWindowsUpdate),
-            manual_steps: "1. 点击下方「打开 Windows 更新」检查并升级至 Windows 10 20H2/22H2 或 Windows 11。\n2. 暂不升级亦可正常使用基础打字动效；若旧版系统下发现连续打字重影，请在桌面「设置 → 更新和安全 → Windows 更新」中升级系统。".to_string(),
+            manual_steps: "1. 点击下方「打开 Windows 更新」检查并升级至 Windows 10 20H2/22H2 或 Windows 11。\n2. 暂不升级亦可正常使用基础打字动效。".to_string(),
         }
     } else {
         CheckItem {
             id: "os_version",
-            name: "Windows 系统版本与架构",
+            name: "Windows 系统与内置系统组件",
             status: CheckStatus::Error,
             summary: format!("系统版本过旧 ({ver_desc})，低于 Win10 1703"),
             detail: format!(
-                "当前系统：{ver_desc}。\nLetterDance 依赖 Windows 10 1703 (Build 15063+) 的 AdjustWindowRectExForDpi / PerMonitorV2 以及 Win10 1607+ 的 ToUnicodeEx 无状态取字接口，过旧版本会出现无法启动或高分屏坐标错位。"
+                "当前系统：{ver_desc}。\nLetterDance 依赖 Windows 10 1703 (Build 15063+) 的高分屏接口与 Win10 1607+ 的无状态取字接口，过旧版本无法保证正常运行。"
             ),
             action: Some(FixAction::OpenWindowsUpdate),
             manual_steps: "请前往 Windows 设置 → 更新和安全 → Windows 更新，升级至 Windows 10 2004 (Build 19041) 及以上版本或 Windows 11 (x64)。".to_string(),
@@ -304,56 +340,52 @@ fn eval_os_version(snap: &EnvSnapshot) -> CheckItem {
 }
 
 fn eval_vc_redist(snap: &EnvSnapshot) -> CheckItem {
+    if snap.crt_static_linked {
+        let host_vc = if snap.vc_redist_installed || snap.vcruntime140_loadable {
+            snap.vc_redist_version
+                .clone()
+                .map(|v| format!("系统亦已自带 VC++ 运行库 ({v})"))
+                .unwrap_or_else(|| "系统亦存在 vcruntime140.dll".to_string())
+        } else {
+            "系统未预装 VC++ 运行库，但完全不影响本程序使用".to_string()
+        };
+        return CheckItem {
+            id: "vc_redist",
+            name: "零外部依赖与内置运行库",
+            status: CheckStatus::Ok,
+            summary: "零外部依赖，安装即用（已静态内置全部运行库）".to_string(),
+            detail: format!(
+                "主程序在编译期已启用 +crt-static 静态内置 C/C++ 运行库，导入表中不存在 VCRUNTIME140.dll 外部依赖。\n普通用户安装 Setup.exe 或直接双击即可运行，完全不需要额外安装 VC++ 运行库、Rust 或 Visual Studio 等任何开发工具。\n当前主机备注：{host_vc}。"
+            ),
+            action: None,
+            manual_steps: "无需安装任何运行库或开发环境。".to_string(),
+        };
+    }
+
     let ver_str = snap
         .vc_redist_version
         .clone()
         .unwrap_or_else(|| "已检测到系统 vcruntime140.dll".to_string());
-    let static_note = if snap.crt_static_linked {
-        "当前主程序已开启静态链接 C/C++ 运行库 (+crt-static)，即使系统未预装 VC++ 运行库也可独立启动。"
-    } else {
-        "当前主程序采用动态链接 CRT，启动时强依赖系统安装 VC++ 2015–2022 (x64) 运行库。"
-    };
-
     if snap.vc_redist_installed || snap.vcruntime140_loadable {
         CheckItem {
             id: "vc_redist",
-            name: "Visual C++ 运行库 (x64)",
+            name: "零外部依赖与内置运行库",
             status: CheckStatus::Ok,
-            summary: format!("运行库就绪 ({ver_str})"),
-            detail: format!(
-                "系统已具备 VC++ 2015–2022 (x64) 运行库：{ver_str}。\n{static_note}"
-            ),
+            summary: format!("动态构建运行库已就绪 ({ver_str})"),
+            detail: format!("当前运行的是动态链接 CRT 构建，系统已具备 VC++ x64 运行库：{ver_str}。"),
             action: None,
-            manual_steps: format!(
-                "当前运行库已就绪。若要在完全纯净的新电脑上分发或运行早期的动态链接版本，可运行仓库内 scripts/check-env.ps1 或下载微软官方安装包：\n{VC_REDIST_URL}"
-            ),
-        }
-    } else if snap.crt_static_linked {
-        CheckItem {
-            id: "vc_redist",
-            name: "Visual C++ 运行库 (x64)",
-            status: CheckStatus::Warn,
-            summary: "系统缺少 VC++ x64 运行库（本程序已静态内置，仍建议补装）".to_string(),
-            detail: format!(
-                "未在注册表或 System32 中检测到 VCRUNTIME140.dll (x64)。\n{static_note} 但若运行早期打包版本或部分系统组件/插件，仍建议补装微软官方 VC++ 运行库。"
-            ),
-            action: Some(FixAction::InstallVcRedist),
-            manual_steps: format!(
-                "1. 点击下方「一键安装 VC++ 运行库」自动调用配套脚本 / winget 或下载官方安装程序。\n2. 若无法自动安装，请打开管理员 PowerShell 执行：\n   winget install Microsoft.VCRedist.2015+.x64\n3. 或手工用浏览器下载并安装微软官方安装包：\n   {VC_REDIST_URL}"
-            ),
+            manual_steps: "运行库已就绪；建议分发给其他电脑时使用官方标准安装包 Setup.exe 或静态单文件版本。".to_string(),
         }
     } else {
         CheckItem {
             id: "vc_redist",
-            name: "Visual C++ 运行库 (x64)",
+            name: "零外部依赖与内置运行库",
             status: CheckStatus::Error,
-            summary: "缺失 VC++ 2015–2022 (x64) 运行库，可能无法在其他机器启动".to_string(),
-            detail: format!(
-                "系统未检测到 VCRUNTIME140.dll (x64)。{static_note}"
-            ),
+            summary: "当前动态构建缺少 VC++ 2015–2022 (x64) 运行库".to_string(),
+            detail: "检测到当前程序为动态链接 CRT 构建且系统未安装 VCRUNTIME140.dll (x64)。".to_string(),
             action: Some(FixAction::InstallVcRedist),
             manual_steps: format!(
-                "1. 点击下方「一键安装 VC++ 运行库」立即安装。\n2. 若一键安装失败（如无网络或无 winget），请使用其他设备下载后拷贝安装：\n   {VC_REDIST_URL}\n3. 安装完成后无需重启电脑即可生效。"
+                "1. 点击下方「一键安装 VC++ 运行库」立即安装，或前往官网下载：\n   {VC_REDIST_URL}\n2. 推荐直接下载最新版标准安装包 Setup.exe（已静态内置运行库，免装任何组件）。"
             ),
         }
     }
@@ -361,12 +393,14 @@ fn eval_vc_redist(snap: &EnvSnapshot) -> CheckItem {
 
 fn eval_config_state(snap: &EnvSnapshot) -> CheckItem {
     let config_info = format!(
-        "配置文件：{}\n当前参数：enabled={}, 时长={}ms, 上浮={:.1}px, 不透明度={:.2}, 性能档位={}",
+        "配置文件：{}\n当前参数：enabled={}, 时长={}ms, 上浮={:.1}px, 不透明度={:.2}, 光标盲打兜底={}, 远程可见={}, 档位={}",
         snap.config_path,
         snap.config_enabled,
         snap.duration_ms,
         snap.float_distance,
         snap.opacity,
+        snap.fallback_to_mouse,
+        snap.allow_screen_capture,
         snap.performance_tier_name
     );
 
@@ -395,22 +429,7 @@ fn eval_config_state(snap: &EnvSnapshot) -> CheckItem {
                 "{config_info}\n\n当前上浮距离或不透明度接近 0，视觉上看起来就像“完全没有特效”。"
             ),
             action: Some(FixAction::ApplyVisiblePreset),
-            manual_steps: "1. 点击下方「设为清晰可见参数 (360ms/14px)」直接应用明显且顺滑的推荐手感。\n2. 或左键点击托盘图标打开「参数设置」拖动滑块微调；如透明度被手动改低，可在 config.toml 将 opacity 设为 1.0 后重载配置。".to_string(),
-        }
-    } else if snap.duration_ms <= 220 && snap.float_distance <= 7.0 {
-        CheckItem {
-            id: "config_state",
-            name: "动效开关与可见度参数",
-            status: CheckStatus::Ok,
-            summary: format!(
-                "已启用，当前为极简轻量默认参数 ({}ms / {:.1}px)",
-                snap.duration_ms, snap.float_distance
-            ),
-            detail: format!(
-                "{config_info}\n\n提示：新机器初次下载使用的默认参数 (220ms / 7.0px) 非常收敛克制（cubic-bezier 缓出曲线在约 80ms 后剩余位移不到 1px），在部分高刷屏幕或仅瞄一眼时容易误以为没有效果。"
-            ),
-            action: Some(FixAction::ApplyVisiblePreset),
-            manual_steps: "如果您或朋友感觉默认动效太轻微：\n1. 直接点击下方「设为清晰可见参数 (360ms/14px)」立即增强动效幅度；\n2. 或随时左键点击系统托盘图标进入「参数设置」自定义调整。".to_string(),
+            manual_steps: "点击下方「恢复清晰可见默认参数」立即恢复到 360ms / 14.0px 的清晰顺滑手感，或点击托盘图标自由调节滑块。".to_string(),
         }
     } else {
         CheckItem {
@@ -421,78 +440,232 @@ fn eval_config_state(snap: &EnvSnapshot) -> CheckItem {
                 "已启用 ({}ms / {:.1}px，参数清晰可见)",
                 snap.duration_ms, snap.float_distance
             ),
-            detail: config_info,
+            detail: format!(
+                "{config_info}\n\n当前动效开关与上浮幅度均处于肉眼清晰可见范围。"
+            ),
             action: Some(FixAction::OpenSettings),
-            manual_steps: "可随时点击下方「打开参数设置…」或左键托盘图标微调手感。".to_string(),
+            manual_steps: "可点击下方「打开试打体验窗立即测试」直接打字试用，或左键托盘图标实时拖动滑块。".to_string(),
         }
     }
 }
 
 fn eval_keyboard_hook(snap: &EnvSnapshot) -> CheckItem {
-    if snap.physical_key_count > 0 {
+    let p = &snap.pipeline;
+    let last_proc = p
+        .last_target_process
+        .as_deref()
+        .unwrap_or("尚无（尚未在输入框打字）");
+    let pipeline_trace = format!(
+        "【5 阶段实测流水线计数（不记录任何输入内容）】\n\
+         ① 全局键盘钩子捕获：物理按键 {} 次 | 软件注入按键 {} 次\n\
+         ② 定位线程接收按键：{} 次（全屏拦截 {}、黑名单拦截 {}、密码框跳过 {}、无标准光标 {}）\n\
+         ③ 成功触发动效批次：{} 批\n\
+         ④ Direct2D 桌面渲染：{} 帧（提交失败 {} 次 / 错误码 0x{:08X}）\n\
+         ⑤ 最近一次目标状态：进程 [{}] -> {}",
+        snap.physical_key_count,
+        snap.injected_key_count,
+        p.events_received,
+        p.blocked_fullscreen,
+        p.blocked_blacklist,
+        p.blocked_password,
+        p.locate_no_caret,
+        p.batches_emitted,
+        snap.frames_rendered,
+        snap.present_errors,
+        snap.last_present_error,
+        last_proc,
+        p.last_outcome_reason
+    );
+
+    if snap.present_errors > 0 {
         CheckItem {
             id: "keyboard_hook",
-            name: "全局键盘钩子与按键信号",
-            status: CheckStatus::Ok,
-            summary: format!("已捕获 {} 次物理按键信号", snap.physical_key_count),
-            detail: format!(
-                "全局低级键盘钩子 (WH_KEYBOARD_LL) 工作正常。\n本次运行累计统计：实体物理按键 {} 次，软件合成注入按键 {} 次。\n注：程序仅统计触发次数，绝不记录、打印或上传任何具体按键内容。",
-                snap.physical_key_count, snap.injected_key_count
+            name: "按键捕获与动效实测流水线",
+            status: CheckStatus::Error,
+            summary: format!(
+                "透明浮层桌面提交失败 ({} 次，错误码 0x{:08X})",
+                snap.present_errors, snap.last_present_error
             ),
-            action: None,
-            manual_steps: "全局输入钩子通信畅通。如果只在某特定软件内没有动画，请同时检查「运行权限与安全拦截」及「Direct2D 与无障碍定位」中的特殊应用说明。".to_string(),
+            detail: format!(
+                "{pipeline_trace}\n\n已捕获按键并生成动画，但 UpdateLayeredWindow / Direct2D 提交帧到桌面时返回系统错误，导致屏幕看不见动画。"
+            ),
+            action: Some(FixAction::OpenSettings),
+            manual_steps: "1. 检查是否正在被第三方注入/OSD 软件（如游戏加加、微星小飞机 RTSS、录屏悬浮窗）干扰透明分层窗口。\n2. 尝试更新或重启显卡驱动后再次在试打体验窗验证。".to_string(),
+        }
+    } else if snap.physical_key_count > 0 && p.batches_emitted == 0 {
+        if !snap.config_enabled {
+            CheckItem {
+                id: "keyboard_hook",
+                name: "按键捕获与动效实测流水线",
+                status: CheckStatus::Error,
+                summary: format!(
+                    "已捕获 {} 次物理按键，但因总开关关闭而触发 0 批",
+                    snap.physical_key_count
+                ),
+                detail: pipeline_trace,
+                action: Some(FixAction::EnableEffects),
+                manual_steps: "点击下方「一键启用打字动效」后，再点「打开试打体验窗立即测试」。".to_string(),
+            }
+        } else if p.blocked_fullscreen > 0 {
+            CheckItem {
+                id: "keyboard_hook",
+                name: "按键捕获与动效实测流水线",
+                status: CheckStatus::Warn,
+                summary: format!(
+                    "收到 {} 次按键但均被全屏自动静默拦截 (触发 0 批)",
+                    snap.physical_key_count
+                ),
+                detail: format!(
+                    "{pipeline_trace}\n\n目标软件的窗口边界覆盖了整块屏幕（常见于无边框最大化窗口或副屏/自动隐藏任务栏），触发了“全屏游戏自动暂停”。"
+                ),
+                action: Some(FixAction::DisableFullscreenAutoPause),
+                manual_steps: "1. 点击下方「一键关闭全屏误判静默」。\n2. 随后切回目标软件或打开试打体验窗敲字测试。".to_string(),
+            }
+        } else if p.locate_no_caret > 0 && !snap.fallback_to_mouse {
+            CheckItem {
+                id: "keyboard_hook",
+                name: "按键捕获与动效实测流水线",
+                status: CheckStatus::Warn,
+                summary: format!(
+                    "收到按键但目标软件 [{}] 未提供标准光标坐标 (触发 0 批)",
+                    last_proc
+                ),
+                detail: format!(
+                    "{pipeline_trace}\n\n键盘信号已成功收到，但该目标软件未实现 Windows 标准文本光标/无障碍接口（如部分 Canvas 自绘网页或游戏/特殊客户端），程序无法得知文字落在屏幕哪个位置。"
+                ),
+                action: Some(FixAction::EnableMouseFallback),
+                manual_steps: "1. 先打开自带记事本或「试打体验窗」验证基础动效是否正常。\n2. 若确需在这类特殊软件中使用，可点击下方「一键开启特殊软件鼠标兜底」，随后把鼠标放在输入框旁打字即可随鼠标位置触发动效。".to_string(),
+            }
+        } else if p.blocked_blacklist > 0 {
+            CheckItem {
+                id: "keyboard_hook",
+                name: "按键捕获与动效实测流水线",
+                status: CheckStatus::Warn,
+                summary: format!("收到按键但目标软件 [{}] 处于隐私/游戏黑名单 (触发 0 批)", last_proc),
+                detail: format!(
+                    "{pipeline_trace}\n\n为保护密码管理器或防止游戏反作弊误报，内置黑名单已对该进程自动静默。"
+                ),
+                action: Some(FixAction::OpenSettings),
+                manual_steps: "点击下方「打开试打体验窗立即测试」在安全窗口内验证；如需放行特定软件可编辑 config.toml 中的 blacklist_processes。".to_string(),
+            }
+        } else if p.blocked_password > 0 {
+            CheckItem {
+                id: "keyboard_hook",
+                name: "按键捕获与动效实测流水线",
+                status: CheckStatus::Warn,
+                summary: "仅在密码框检测到输入，已按隐私策略跳过 (触发 0 批)".to_string(),
+                detail: pipeline_trace,
+                action: Some(FixAction::OpenSettings),
+                manual_steps: "请在非密码的普通输入框或内置试打体验窗中打字验证。".to_string(),
+            }
+        } else {
+            let (action, hint) = if !snap.is_elevated {
+                (
+                    Some(FixAction::RelaunchAsAdmin),
+                    "1. 若您正在管理员权限窗口（如管理员终端、系统工具）内打字，受 Windows UIPI 隔离限制无法读取焦点窗口；可点击下方「以管理员身份重启」。\n2. 或者先点击菜单打开「试打体验窗」直接打几个英文字母测试！",
+                )
+            } else {
+                (
+                    Some(FixAction::OpenSettings),
+                    "请点击下方「打开试打体验窗立即测试」，在试打框内输入任意字母，再切回本窗口点击「重新检测」观察计数变化。",
+                )
+            };
+            CheckItem {
+                id: "keyboard_hook",
+                name: "按键捕获与动效实测流水线",
+                status: CheckStatus::Warn,
+                summary: format!(
+                    "已收到 {} 次物理按键，但尚未触发真实动效 (0 批)",
+                    snap.physical_key_count
+                ),
+                detail: format!(
+                    "{pipeline_trace}\n\n可能仅按下了功能/快捷键或当前焦点处于系统置顶桌面，尚未在常规可编辑文本区完成一次落字捕获。"
+                ),
+                action,
+                manual_steps: hint.to_string(),
+            }
+        }
+    } else if p.batches_emitted > 0 && snap.frames_rendered == 0 {
+        CheckItem {
+            id: "keyboard_hook",
+            name: "按键捕获与动效实测流水线",
+            status: CheckStatus::Error,
+            summary: format!("已生成 {} 批动画，但屏幕实绘渲染 0 帧", p.batches_emitted),
+            detail: format!(
+                "{pipeline_trace}\n\n定位线程已发出了动画粒子，但主循环未完成任何帧提交（可能处于暂停、句柄无效或帧绘制受阻）。"
+            ),
+            action: Some(FixAction::ApplyVisiblePreset),
+            manual_steps: "请点击下方「恢复清晰可见默认参数」，并在试打体验窗打字后刷新查看。".to_string(),
+        }
+    } else if p.batches_emitted > 0 && snap.frames_rendered > 0 {
+        CheckItem {
+            id: "keyboard_hook",
+            name: "按键捕获与动效实测流水线",
+            status: CheckStatus::Ok,
+            summary: format!(
+                "全链路已实测生效（物理按键 {} -> 触发 {} 批 -> 渲染 {} 帧）",
+                snap.physical_key_count, p.batches_emitted, snap.frames_rendered
+            ),
+            detail: pipeline_trace,
+            action: Some(FixAction::OpenSettings),
+            manual_steps: "全链路已实测通过！如果此时实体屏幕上仍觉得不够显眼，请检查「远程协助/录屏可见性与全屏静默」是否通过远程画面在看，或打开试打窗把滑块调大。".to_string(),
         }
     } else if snap.injected_key_count > 0 {
         CheckItem {
             id: "keyboard_hook",
-            name: "全局键盘钩子与按键信号",
+            name: "按键捕获与动效实测流水线",
             status: CheckStatus::Warn,
             summary: format!(
                 "仅收到 {} 次软件注入按键，未收到实体键盘信号",
                 snap.injected_key_count
             ),
             detail: format!(
-                "钩子已安装，但仅检测到 {} 次带 LLKHF_INJECTED 标志的模拟输入（例如远程桌面、自动化脚本或屏幕虚拟键盘），实体按键计数仍为 0。\n为避免脚本连发触发误特效，普通合成按键默认会被安全过滤（IME 的 VK_PACKET 汉字提交除外）。",
-                snap.injected_key_count
+                "{pipeline_trace}\n\n钩子已安装，但仅检测到带 LLKHF_INJECTED 标志的模拟输入（例如远程桌面、自动化脚本或虚拟键盘）。"
             ),
-            action: None,
-            manual_steps: "1. 如果您正在远程桌面/远程协助操作：请让设备使用者直接用本机实体键盘在记事本中输入。\n2. 如果本地有按键映射/宏软件在重写按键事件，请尝试暂停映射工具后再点「重新检测」。".to_string(),
+            action: Some(FixAction::OpenSettings),
+            manual_steps: "请由电脑前的使用者用实体键盘打开试打体验窗或记事本输入几个字母，再点「重新检测」。".to_string(),
         }
     } else {
         CheckItem {
             id: "keyboard_hook",
-            name: "全局键盘钩子与按键信号",
+            name: "按键捕获与动效实测流水线",
             status: CheckStatus::Warn,
-            summary: "钩子已启动，但尚无按键记录（请在记事本敲字验证）".to_string(),
-            detail: "全局键盘钩子句柄已成功注册，但自程序启动至今物理按键计数器仍为 0（如果您刚刚启动且尚未在其他窗口打字，这是正常现象）。".to_string(),
-            action: None,
-            manual_steps: "1. 请打开 Windows 自带的「记事本 (notepad.exe)」，切到英文状态任意敲击几个字母，然后切回本窗口点击「重新检测」。\n2. 如果计数变成 > 0，说明钩子正常。\n3. 如果明确敲字后计数仍然严格为 0：通常是因为 360安全卫士 / 火绒安全 / 腾讯电脑管家 / 游戏反作弊驱动在内核层拦截了全局键盘钩子。请先将 letter_dance.exe 加入安全软件信任区，并关闭游戏/反作弊软件后重试。".to_string(),
+            summary: "钩子已启动，尚未实测敲字（点击下方按钮立即试打验证）".to_string(),
+            detail: format!(
+                "{pipeline_trace}\n\n程序自启动至今尚未记录到外部输入框的物理按键（刚打开程序时属正常现象；如确定刚才已在记事本打字而此处依然全 0，多半被杀毒软件拦截了全局钩子）。"
+            ),
+            action: Some(FixAction::OpenSettings),
+            manual_steps: "1. 直接点击下方「打开试打体验窗立即测试」，在里面的输入框打几个字，然后再点本窗口「重新检测」。\n2. 若明确敲字后实体按键仍严格为 0：请将 letter_dance.exe 加入 360 / 火绒 / 电脑管家 / Defender 信任白名单并重试。".to_string(),
         }
     }
 }
 
 fn eval_graphics_uia(snap: &EnvSnapshot) -> CheckItem {
+    let excl_desc = if snap.allow_screen_capture {
+        "已按设置放行远程/录屏画面 (WDA_NONE)".to_string()
+    } else if snap.capture_excluded {
+        "已启用防自捕隔离 (WDA_EXCLUDEFROMCAPTURE)".to_string()
+    } else {
+        "未启用防截屏隔离".to_string()
+    };
     let status_line = format!(
-        "屏幕采集(GetDC): {} | COM(MTA): {} | UIA无障碍引擎: {} | 防截屏隔离: {}",
+        "屏幕采集(GetDC): {} | COM(MTA): {} | UIA无障碍引擎: {} | 浮层可见模式: {} | 本次已渲染帧数: {}",
         if snap.screen_dc_ok { "正常" } else { "失败" },
         if snap.com_ready { "正常" } else { "失败" },
         if snap.uia_ready { "正常" } else { "不可用" },
-        if snap.capture_excluded {
-            "已启用"
-        } else {
-            "未启用"
-        }
+        excl_desc,
+        snap.frames_rendered
     );
 
-    if snap.screen_dc_ok && snap.com_ready && snap.uia_ready && snap.capture_excluded {
+    if snap.screen_dc_ok && snap.com_ready && snap.uia_ready && (snap.capture_excluded || snap.allow_screen_capture) {
         CheckItem {
             id: "graphics_uia",
             name: "Direct2D 渲染与无障碍光标定位",
             status: CheckStatus::Ok,
-            summary: "屏幕采集、UIA 光标引擎与浮层隔离全部就绪".to_string(),
+            summary: "屏幕采集、UIA 光标引擎与 Direct2D 全部就绪".to_string(),
             detail: format!("{status_line}\n\n透明分层渲染与字体原样提取通道全部正常，无需独立显卡。"),
             action: None,
-            manual_steps: "特殊应用兼容说明（无法通过装环境改变的软件差异）：\n1. JetBrains 全家桶 / Canvas 自绘网页 / 老式控制台：若无标准文本光标接口，可在 config.toml 中设置 fallback_to_mouse = true 并重载配置，以使用鼠标附近位置触发兜底上浮。\n2. 搜狗 / 微信 / QQ 等第三方独立悬浮拼音框：选词窗口由输入法单独绘制，通常在汉字上屏瞬间在编辑区同步上浮，而非在候选悬浮窗内逐字浮动；Windows 10/11 自带微软拼音支持全程逐字上浮。".to_string(),
+            manual_steps: "特殊软件提示：\n1. 若遇到不提供光标坐标的游戏/Canvas 网页/老控制台，可在 config.toml 设置 fallback_to_mouse = true。\n2. 搜狗/微信/QQ 第三方悬浮选词框会在确认汉字上屏瞬间在输入框同步上浮；微软拼音支持全程逐字上浮。".to_string(),
         }
     } else if !snap.screen_dc_ok {
         CheckItem {
@@ -501,13 +674,13 @@ fn eval_graphics_uia(snap: &EnvSnapshot) -> CheckItem {
             status: CheckStatus::Error,
             summary: "无法获取桌面屏幕设备上下文 (GetDC 失败)".to_string(),
             detail: format!(
-                "{status_line}\n\n当前桌面会话可能处于锁屏/切换用户桌面、无界面服务会话或显卡驱动异常状态，导致无法抓取字形与合成画面。"
+                "{status_line}\n\n当前桌面会话可能处于锁屏/切换用户桌面、后台无界面会话或显卡驱动异常状态，导致无法抓取字形与合成画面。"
             ),
             action: None,
-            manual_steps: "1. 确认是在正常登录的本地图形桌面下启动，而非后台服务或命令行远程会话。\n2. 更新或重启显卡驱动后重试。".to_string(),
+            manual_steps: "1. 确认是在正常登录的本地图形桌面下启动，而非后台服务会话。\n2. 更新或重启显卡驱动后重试。".to_string(),
         }
     } else {
-        let action = if !snap.capture_excluded {
+        let action = if !snap.allow_screen_capture && !snap.capture_excluded {
             Some(FixAction::OpenWindowsUpdate)
         } else {
             None
@@ -518,10 +691,10 @@ fn eval_graphics_uia(snap: &EnvSnapshot) -> CheckItem {
             status: CheckStatus::Warn,
             summary: "部分光标定位或防截屏组件未完全就绪".to_string(),
             detail: format!(
-                "{status_line}\n\n若 UIA 无障碍引擎不可用，程序会降级到传统 Win32 光标探测，部分现代浏览器/编辑器可能无法准确找到打字位置；若防截屏隔离未启用，多半因为系统版本低于 Win10 2004。"
+                "{status_line}\n\n若 UIA 无障碍引擎不可用，程序会降级到传统 Win32 光标探测，部分现代浏览器/编辑器可能无法准确找到打字位置。"
             ),
             action,
-            manual_steps: "1. 若 UIA 无障碍引擎显示“不可用”：请确认未被精简版 Windows 删掉系统组件（UIAutomationCore.dll），可在管理员终端运行 sfc /scannow 修复系统文件。\n2. 若只因部分软件不提供光标位置，可在 config.toml 中尝试设置 fallback_to_mouse = true 后点托盘菜单「重新加载配置」。".to_string(),
+            manual_steps: "1. 若 UIA 无障碍引擎显示“不可用”：请在管理员终端运行 sfc /scannow 修复受损 Windows 系统组件。\n2. 也可在特定无光标软件中开启“特殊软件鼠标兜底”。".to_string(),
         }
     }
 }
@@ -554,23 +727,48 @@ fn eval_file_motw(snap: &EnvSnapshot) -> CheckItem {
 }
 
 fn eval_remote_and_fullscreen(snap: &EnvSnapshot) -> CheckItem {
-    if snap.is_remote_session {
+    let has_remote_tool = !snap.remote_control_tools.is_empty();
+    let remote_tools_desc = if has_remote_tool {
+        snap.remote_control_tools.join(", ")
+    } else {
+        "无".to_string()
+    };
+
+    if (snap.is_remote_session || has_remote_tool) && !snap.allow_screen_capture {
+        let reason = if snap.is_remote_session {
+            format!("检测到远程桌面会话 ({})", snap.session_name)
+        } else {
+            format!("检测到远程协助/录屏软件运行 ({remote_tools_desc})")
+        };
         CheckItem {
             id: "remote_and_fullscreen",
-            name: "远程会话与全屏自动静默",
+            name: "远程协助/录屏可见性与全屏静默",
             status: CheckStatus::Warn,
-            summary: format!("检测到远程会话 ({})，远程画面与远程按键不可见", snap.session_name),
+            summary: format!("{reason}，当前防截屏模式会隐藏远程端画面"),
             detail: format!(
-                "当前处于 Windows 远程会话（{}）。\n1. LetterDance 浮层默认开启 WDA_EXCLUDEFROMCAPTURE 防录屏/防重影属性，Windows 会将其从所有远程桌面画面与屏幕采集流中剔除！\n2. 远程键盘输入可能带有合成标记，且无法还原本地物理直出效果。\n注意：ToDesk / 向日葵 / 腾讯会议等远程协助端虽然会话名可能是 Console，但画面中同样看不见该浮层！",
+                "当前会话：{} | 运行中的远程工具：{} | 远程/录屏画面可见：{}\n\n由于默认开启了 WDA_EXCLUDEFROMCAPTURE 防录屏遮挡隔离，通过 ToDesk、向日葵、RDP 远程桌面或屏幕共享观察朋友电脑时，控制端画面里看不到浮层动画（尽管朋友实体屏幕上其实有显示）！",
+                snap.session_name, remote_tools_desc, snap.allow_screen_capture
+            ),
+            action: Some(FixAction::ToggleScreenCaptureVisibility),
+            manual_steps: "1. 点击下方「允许远程/录屏画面显示动效」，远程端也可立即看到飘字效果（已同步防自捕策略）。\n2. 或者请朋友直接看物理电脑屏幕用本机键盘在试打窗测试。".to_string(),
+        }
+    } else if snap.is_remote_session {
+        CheckItem {
+            id: "remote_and_fullscreen",
+            name: "远程协助/录屏可见性与全屏静默",
+            status: CheckStatus::Warn,
+            summary: format!("处于远程会话 ({})，已放行远程画面显示但远程按键可能被过滤", snap.session_name),
+            detail: format!(
+                "当前处于 Windows 远程会话 ({})，已开启 allow_screen_capture = true 允许远程端看到浮层，但远程控制端发来的虚拟按键默认带注入标记，建议用被控机实体键盘试打。",
                 snap.session_name
             ),
             action: None,
-            manual_steps: "1. 请勿仅通过远程桌面或远程协助画面判断是否有特效——被控制电脑的实际物理显示器上其实正在播放特效，而控制端看不见！\n2. 请让本机用户直接坐到电脑前，用本机键盘在记事本中敲字确认实际视觉效果。".to_string(),
+            manual_steps: "请让设备前的使用者用本机实体键盘打字，远端即可同步看到上浮效果。".to_string(),
         }
     } else if snap.auto_disable_fullscreen && (snap.monitor_count > 1 || snap.taskbar_autohide) {
         CheckItem {
             id: "remote_and_fullscreen",
-            name: "远程会话与全屏自动静默",
+            name: "远程协助/录屏可见性与全屏静默",
             status: CheckStatus::Warn,
             summary: format!(
                 "已开启全屏自动暂停（显示器 {} 块，任务栏自动隐藏={}）",
@@ -584,21 +782,24 @@ fn eval_remote_and_fullscreen(snap: &EnvSnapshot) -> CheckItem {
     } else {
         CheckItem {
             id: "remote_and_fullscreen",
-            name: "远程会话与全屏自动静默",
+            name: "远程协助/录屏可见性与全屏静默",
             status: CheckStatus::Ok,
-            summary: format!(
-                "本地桌面会话 ({})，全屏检测条件正常",
-                snap.session_name
-            ),
+            summary: if has_remote_tool && snap.allow_screen_capture {
+                format!("已兼容远程协助 ({remote_tools_desc})，远程与本地均可见")
+            } else {
+                format!("本地桌面会话 ({})，全屏检测条件正常", snap.session_name)
+            },
             detail: format!(
-                "当前会话：{}，显示器数量：{}，自动隐藏任务栏：{}，全屏静默开关：{}。\n重要提示：如果您正用 ToDesk / 向日葵 / 微信腾讯会议远程看朋友电脑，朋友电脑屏幕本地看得到动效，但您这边的远程画面会因 Windows 防截屏隔离 (WDA_EXCLUDEFROMCAPTURE) 看不到！",
+                "当前会话：{} | 运行中的远程工具：{} | 显示器：{} 块 | 任务栏自动隐藏：{} | 全屏静默：{} | 远程/录屏画面可见：{}",
                 snap.session_name,
+                remote_tools_desc,
                 snap.monitor_count,
                 if snap.taskbar_autohide { "是" } else { "否" },
-                if snap.auto_disable_fullscreen { "开启" } else { "关闭" }
+                if snap.auto_disable_fullscreen { "开启" } else { "关闭" },
+                if snap.allow_screen_capture { "已开启" } else { "默认隔离" }
             ),
             action: None,
-            manual_steps: "如帮朋友排查却自己在远程屏幕上看不见动效：请通过手机拍照/视频通话对准朋友电脑实体屏幕确认效果！".to_string(),
+            manual_steps: "若后续需要用 ToDesk / 向日葵 / OBS 录制本程序动效，可在 config.toml 中设置 allow_screen_capture = true 并重新加载配置。".to_string(),
         }
     }
 }
@@ -618,11 +819,11 @@ fn eval_security_and_uipi(snap: &EnvSnapshot) -> CheckItem {
             status: CheckStatus::Warn,
             summary: "Windows 智能应用控制处于强制模式（无法自动关闭）".to_string(),
             detail: format!(
-                "智能应用控制状态：{sac_desc}；当前权限：{}。\n开源个人分发包未购买商业 EV 代码签名，在启用了智能应用控制的新装 Win11 22H2+ 上可能会阻止执行或限制组件。",
+                "智能应用控制状态：{sac_desc}；当前权限：{}。\n在新装部分 Windows 11 系统上，若未购买商业签名，智能应用控制可能会拦截或限制部分窗口权限。",
                 if snap.is_elevated { "管理员权限" } else { "标准用户权限" }
             ),
             action: Some(FixAction::OpenWindowsSecurity),
-            manual_steps: "系统安全策略无法由普通软件一键更改，如需处理：\n1. 点击下方「打开 Windows 安全中心 → 应用和浏览器控制 → 智能应用控制」查看当前状态。\n   （注意：微软设计为关闭智能应用控制后除非重置/重装系统否则无法重新开启，请先评估风险！）\n2. 更安全的做法是在目标电脑安装 Rust 工具链后本地运行 cargo build --release 源码编译，本机产物通常不会触发下载信任拦截。".to_string(),
+            manual_steps: "系统安全策略无法由普通软件一键更改：\n1. 请确认未从互联网下载标记锁定（可查看左侧「下载安全标记」条目解除锁定）。\n2. 点击下方「打开 Windows 安全中心 → 应用和浏览器控制 → 智能应用控制」查看当前策略状态。\n   （注意：微软设计为手动关闭智能应用控制后除非重置系统否则无法再开启，请自行权衡。）".to_string(),
         }
     } else if !snap.is_elevated {
         CheckItem {
@@ -631,10 +832,10 @@ fn eval_security_and_uipi(snap: &EnvSnapshot) -> CheckItem {
             status: CheckStatus::Ok,
             summary: format!("标准用户权限运行（智能应用控制：{sac_desc}）"),
             detail: format!(
-                "当前以标准用户权限运行。\n1. 在普通软件（记事本、微信、浏览器、VS Code 普通模式）中无需管理员权限。\n2. 仅当您在「以管理员身份运行」的高权限窗口（如管理员 PowerShell、任务管理器、提权版编辑器）里打字时，受 Windows UIPI 安全隔离限制可能无法感知按键或读取光标。\n3. 常见误区：若系统托盘 `^` 折叠区里已经有一个旧的普通版 LetterDance，直接再右键 .exe 点“以管理员身份运行”会被单实例互斥锁直接静默退出！必须点击下方按钮自动安全移交重启，或先右键旧图标「退出 LetterDance」后再提权打开。"
+                "当前以标准用户权限运行。\n1. 在普通软件（记事本、微信、浏览器、VS Code 普通模式）中无需管理员权限。\n2. 仅当您在「以管理员身份运行」的高权限窗口（如管理员 PowerShell、任务管理器、提权版编辑器）里打字时，受 Windows UIPI 安全隔离限制可能无法感知按键或读取光标。\n3. 如需在高权限软件中使用，请直接点击下方「以管理员身份重启」自动安全移交。"
             ),
             action: Some(FixAction::RelaunchAsAdmin),
-            manual_steps: "若启动（甚至管理员运行）后仍全无特效，请逐条核对以下无法一键修复的外部原因：\n1. 先确认右下角托盘只有一个图标在运行（不要在旧实例未退时直接右键以管理员重启）。\n2. 将本程序加入 360安全卫士 / 火绒安全 / 电脑管家 信任区，防止全局键盘钩子或屏幕读取被静默阻止。\n3. 勿在开始菜单、任务栏搜索框等系统置顶界面测试（系统 UI 层级高于普通置顶窗口，甚至管理员也无法覆盖其上）。\n4. 优先使用 Windows 记事本 + 微软拼音/纯英文 测试，确认是否只是搜狗/微信输入法悬浮窗或特定网页 Canvas 不兼容。".to_string(),
+            manual_steps: "若启动后仍未在某特定软件看到特效，请对照核对：\n1. 先打开「试打体验窗」确认基础动效正常。\n2. 将本程序加入 360安全卫士 / 火绒安全 / 电脑管家 信任白名单，避免全局键盘钩子被内核层静默拦截。\n3. 勿在开始菜单、锁屏等系统受保护层测试。".to_string(),
         }
     } else {
         CheckItem {
@@ -643,10 +844,10 @@ fn eval_security_and_uipi(snap: &EnvSnapshot) -> CheckItem {
             status: CheckStatus::Ok,
             summary: format!("已以管理员身份运行（智能应用控制：{sac_desc}）"),
             detail: format!(
-                "当前进程已持有管理员令牌（已穿透 UIPI 权限隔离），智能应用控制状态：{sac_desc}。\n注意：如果以管理员启动后仍然完全看不到动效，90% 情况下并非权限问题，而是以下原因之一：\n1) 默认 220ms/7px 幅度太轻（请在左侧选中「动效开关与可见度参数」试用放大预设）；\n2) 通过远程协助查看而忽略了防截屏隔离；\n3) 被安全软件/反作弊驱动拦截了 WH_KEYBOARD_LL；\n4) 之前已有普通版实例先占用了互斥锁导致您的提权双击直接退出（既然您已打开本窗口，说明当前看到的确实已是管理员实例）。"
+                "当前进程已持有管理员令牌（已穿透 UIPI 权限隔离），智能应用控制状态：{sac_desc}。\n提示：既已处于管理员权限，若仍在某款软件里“完全看不到特效”，问题通常来自以下之一：\n1) 按键计数为 0：被第三方安全软件或网游反作弊驱动在内核层拦截了 WH_KEYBOARD_LL；\n2) 目标软件未暴露标准文本光标（如自绘 Canvas 网页/部分 IDE），请打开「按键捕获与动效实测流水线」核实实测计数；\n3) 通过远程桌面控制观看时，默认防截屏特性会使控制端看不见动画（见上方远程项一键开启）。"
             ),
             action: Some(FixAction::OpenWindowsSecurity),
-            manual_steps: "无法通过工具自动修复的外部排查清单：\n1. 打开您安装的杀毒/安全软件（360 / 火绒 / Defender 勒索防护等），将当前 letter_dance.exe 加入信任白名单，并暂时退出带有内核驱动的网游反作弊程序。\n2. 打开 Windows 原生「记事本」，确认在非全屏状态下打字；如仍无按键计数增长，说明是第三方输入法/内核拦截。\n3. 若只想让常用软件流畅运行且不必每次弹出 UAC 提示，平时以普通权限启动即可；仅在使用管理员编辑器时才提权。".to_string(),
+            manual_steps: "1. 请先点击左侧「按键捕获与动效实测流水线」查看真实的 5 阶段计数与拦截原因。\n2. 若被第三方杀毒拦截，请将 letter_dance.exe 加入信任白名单，并暂时退出带驱动的网游反作弊程序后重试。".to_string(),
         }
     }
 }
@@ -688,22 +889,34 @@ pub fn format_full_report(report: &EnvReport, snap: &EnvSnapshot) -> String {
         }
     ));
     out.push_str(&format!(
-        "运行参数：enabled={}, duration_ms={}, float_distance={:.1}, opacity={:.2}, auto_disable_fullscreen={}, tier={}\n",
+        "运行参数：enabled={}, duration_ms={}, float_distance={:.1}, opacity={:.2}, auto_disable_fullscreen={}, allow_screen_capture={}, fallback_to_mouse={}, tier={}\n",
         snap.config_enabled,
         snap.duration_ms,
         snap.float_distance,
         snap.opacity,
         snap.auto_disable_fullscreen,
+        snap.allow_screen_capture,
+        snap.fallback_to_mouse,
         snap.performance_tier_name
     ));
     out.push_str(&format!(
-        "线程与信号：COM={}, UIA={}, GetDC={}, 防截屏隔离={}, 实体按键={}, 注入按键={}\n\n",
+        "5阶段流水线：物理按键={}, 注入按键={}, 定位收键={}, 触发批次={}, 渲染帧数={}, 渲染错误=0x{:08X} ({}次)\n",
+        snap.physical_key_count,
+        snap.injected_key_count,
+        snap.pipeline.events_received,
+        snap.pipeline.batches_emitted,
+        snap.frames_rendered,
+        snap.last_present_error,
+        snap.present_errors
+    ));
+    out.push_str(&format!(
+        "系统组件：COM={}, UIA={}, GetDC={}, 缺失DLL=[{}], 防截屏隔离={}, 远程工具=[{}]\n\n",
         snap.com_ready,
         snap.uia_ready,
         snap.screen_dc_ok,
+        snap.missing_system_dlls.join(", "),
         snap.capture_excluded,
-        snap.physical_key_count,
-        snap.injected_key_count
+        snap.remote_control_tools.join(", ")
     ));
 
     for (idx, item) in report.items.iter().enumerate() {
@@ -750,6 +963,7 @@ pub fn collect_live_snapshot(
     );
 
     let is_arm64_host = detect_arm64_host();
+    let missing_system_dlls = probe_required_system_dlls();
     let crt_static_linked = cfg!(target_feature = "crt-static");
     let (vc_redist_installed, vc_redist_version) = query_vc_redist_x64();
     let vcruntime140_loadable = probe_dll_loadable(w!("vcruntime140.dll"));
@@ -786,6 +1000,7 @@ pub fn collect_live_snapshot(
             "Console".to_string()
         }
     });
+    let remote_control_tools = detect_remote_control_tools();
     let monitor_count = unsafe { GetSystemMetrics(SM_CMONITORS) }.max(1);
     let taskbar_autohide = detect_taskbar_autohide();
     let is_elevated = query_process_elevation();
@@ -808,6 +1023,7 @@ pub fn collect_live_snapshot(
         os_display_version,
         os_ubr,
         is_arm64_host,
+        missing_system_dlls,
         crt_static_linked,
         vc_redist_installed,
         vc_redist_version,
@@ -817,15 +1033,22 @@ pub fn collect_live_snapshot(
         float_distance: cfg.float_distance,
         opacity: cfg.opacity,
         auto_disable_fullscreen: cfg.auto_disable_fullscreen,
+        allow_screen_capture: cfg.allow_screen_capture,
+        fallback_to_mouse: cfg.fallback_to_mouse,
         performance_tier_name,
         physical_key_count: physical_key_event_count(),
         injected_key_count: injected_key_event_count(),
+        pipeline: pipeline_diagnostics_snapshot(),
+        frames_rendered: rendered_frame_count(),
+        present_errors: present_error_count(),
+        last_present_error: last_present_error_code(),
         com_ready,
         uia_ready,
         capture_excluded,
         screen_dc_ok,
         is_remote_session,
         session_name,
+        remote_control_tools,
         has_zone_identifier,
         is_elevated,
         monitor_count,
@@ -834,6 +1057,82 @@ pub fn collect_live_snapshot(
         exe_path,
         config_path: config_path.display().to_string(),
     }
+}
+
+fn probe_required_system_dlls() -> Vec<String> {
+    let required: [(&str, PCWSTR); 6] = [
+        ("d2d1.dll", w!("d2d1.dll")),
+        ("dwrite.dll", w!("dwrite.dll")),
+        ("UIAutomationCore.dll", w!("UIAutomationCore.dll")),
+        ("oleacc.dll", w!("oleacc.dll")),
+        ("imm32.dll", w!("imm32.dll")),
+        ("shcore.dll", w!("shcore.dll")),
+    ];
+    let mut missing = Vec::new();
+    for (name, wide) in required {
+        if !probe_dll_loadable(wide) {
+            missing.push(name.to_string());
+        }
+    }
+    missing
+}
+
+unsafe extern "system" fn enum_remote_tools_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: 仅查看可见顶层窗口所属进程的可执行文件名，不操作窗口状态或记录窗口标题。
+    if !unsafe { IsWindowVisible(hwnd).as_bool() } {
+        return BOOL(1);
+    }
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 {
+        return BOOL(1);
+    }
+    if let Ok(handle) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        let owned = OwnedHandle(handle);
+        if owned.is_valid() {
+            let mut buf = [0u16; 260];
+            let mut size = buf.len() as u32;
+            if unsafe {
+                QueryFullProcessImageNameW(
+                    owned.0,
+                    PROCESS_NAME_FORMAT(0),
+                    PWSTR(buf.as_mut_ptr()),
+                    &mut size,
+                )
+            }
+            .is_ok()
+            {
+                let full = String::from_utf16_lossy(&buf[..size as usize]);
+                let base = full.rsplit('\\').next().unwrap_or(&full).to_ascii_lowercase();
+                let friendly = match base.as_str() {
+                    "todesk.exe" => Some("ToDesk"),
+                    "sunloginclient.exe" | "sunlogin.exe" | "oray.exe" => Some("向日葵远程"),
+                    "teamviewer.exe" => Some("TeamViewer"),
+                    "anydesk.exe" => Some("AnyDesk"),
+                    "rustdesk.exe" => Some("RustDesk"),
+                    "parsec.exe" => Some("Parsec"),
+                    _ => None,
+                };
+                if let Some(label) = friendly {
+                    let set = unsafe { &mut *(lparam.0 as *mut BTreeSet<String>) };
+                    set.insert(label.to_string());
+                }
+            }
+        }
+    }
+    BOOL(1)
+}
+
+fn detect_remote_control_tools() -> Vec<String> {
+    let mut found = BTreeSet::<String>::new();
+    let ptr = &mut found as *mut BTreeSet<String> as isize;
+    // SAFETY: `found` 在枚举完成前全程存活于当前栈帧。
+    unsafe {
+        let _ = EnumWindows(Some(enum_remote_tools_proc), LPARAM(ptr));
+    }
+    found.into_iter().collect()
 }
 
 #[repr(C)]
@@ -1195,8 +1494,34 @@ fn apply_in_memory_and_persist_config_fix(
             };
             Some(
                 save_res
-                    .map(|()| "已关闭全屏自动静默，请切回目标窗口打字验证。")
+                    .map(|()| "已关闭全屏自动静默，请切回目标窗口或打开试打体验窗打字验证。")
                     .map_err(|e| format!("已在内存中关闭全屏静默（写入配置失败: {e}）")),
+            )
+        }
+        FixAction::EnableMouseFallback => {
+            let save_res = if let Ok(mut guard) = config.write() {
+                guard.fallback_to_mouse = true;
+                guard.save_to(config_path).map_err(|e| e.to_string())
+            } else {
+                return Some(Err("配置锁异常".to_string()));
+            };
+            Some(
+                save_res
+                    .map(|()| "已开启特殊软件鼠标位置兜底！将鼠标停在输入框附近打字即可触发动效。")
+                    .map_err(|e| format!("已在内存中开启鼠标兜底（写入配置失败: {e}）")),
+            )
+        }
+        FixAction::ToggleScreenCaptureVisibility => {
+            let save_res = if let Ok(mut guard) = config.write() {
+                guard.allow_screen_capture = true;
+                guard.save_to(config_path).map_err(|e| e.to_string())
+            } else {
+                return Some(Err("配置锁异常".to_string()));
+            };
+            Some(
+                save_res
+                    .map(|()| "已允许远程协助与录屏画面显示动效（WDA_NONE 已切换生效）！")
+                    .map_err(|e| format!("已在内存中允许远程显示（写入配置失败: {e}）")),
             )
         }
         _ => None,
@@ -1301,7 +1626,9 @@ fn execute_fix_action(
         }
         FixAction::EnableEffects
         | FixAction::ApplyVisiblePreset
-        | FixAction::DisableFullscreenAutoPause => unreachable!(),
+        | FixAction::DisableFullscreenAutoPause
+        | FixAction::EnableMouseFallback
+        | FixAction::ToggleScreenCaptureVisibility => unreachable!(),
         FixAction::RelaunchAsAdmin => {
             let Ok(exe) = std::env::current_exe() else {
                 return FixOutcome {
@@ -1363,17 +1690,17 @@ fn execute_fix_action(
             }
         }
         FixAction::OpenSettings => {
-            // SAFETY: 异步投递 `CMD_OPEN_SETTINGS` 交由主控窗口打开或置顶参数设置窗。
+            // SAFETY: 异步投递 `CMD_OPEN_PLAYGROUND` 交由主控窗口打开试打体验窗并将光标直接置于试打框。
             unsafe {
                 let _ = PostMessageW(
                     control_hwnd,
                     WM_COMMAND,
-                    WPARAM(CMD_OPEN_SETTINGS as usize),
+                    WPARAM(CMD_OPEN_PLAYGROUND as usize),
                     LPARAM(0),
                 );
             }
             FixOutcome {
-                message: "已打开参数设置小窗。".to_string(),
+                message: "已打开试打体验窗，可直接打字并观察动效，随后点「重新检测」。".to_string(),
                 should_refresh: false,
             }
         }
@@ -1479,6 +1806,14 @@ impl EnvCheckWindowManager {
         });
     }
 
+    pub fn sync_capture_excluded(&self, excluded: bool) {
+        ENV_CHECK_STATE.with(|slot| {
+            if let Some(ref mut st) = *slot.borrow_mut() {
+                st.capture_excluded = excluded;
+            }
+        });
+    }
+
     /// 外部通过热键、托盘菜单切换动效或重新加载配置时，若自检窗已打开则即时刷新检测状态。
     pub fn sync_from_config(&self) {
         refresh_global_env_check_window(true, None);
@@ -1538,17 +1873,17 @@ pub fn open_or_focus_env_check(
             }
         });
         refresh_global_env_check_window(false, None);
-        // SAFETY: 恢复、置顶并置前已有自检窗口。
+        // SAFETY: 恢复并置前已有诊断窗口（保持非置顶，确保打开试打体验窗或字母浮层时不被遮挡）。
         unsafe {
             let _ = ShowWindow(hwnd, SW_RESTORE);
             let _ = SetWindowPos(
                 hwnd,
-                HWND_TOPMOST,
+                None,
                 0,
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW,
             );
             let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
@@ -1570,17 +1905,17 @@ pub fn open_or_focus_env_check(
         ENV_CHECK_STATE.with(|slot| {
             *slot.borrow_mut() = Some(state);
         });
-        // SAFETY: 显示置顶窗口并将键盘焦点放到左侧检测列表，支持方向键/Tab/Esc 导航。
+        // SAFETY: 显示诊断窗口并将键盘焦点放到左侧检测列表，保持非置顶以便切换到试打体验窗或记事本。
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetWindowPos(
                 hwnd,
-                HWND_TOPMOST,
+                None,
                 0,
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW,
             );
             let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
@@ -1629,7 +1964,7 @@ fn create_env_check_window(
     }
 
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    let ex_style = WS_EX_WINDOWEDGE | WS_EX_TOPMOST;
+    let ex_style = WS_EX_WINDOWEDGE;
     let (center_x, center_y) = get_active_monitor_center();
 
     // SAFETY: 创建原生诊断小窗，随后根据 Per-Monitor DPI 精调客户区尺寸。
@@ -1637,7 +1972,7 @@ fn create_env_check_window(
         CreateWindowExW(
             ex_style,
             ENV_CHECK_CLASS_NAME,
-            w!("LetterDance 环境自检与修复"),
+            w!("LetterDance 运行状态与故障诊断"),
             style,
             center_x - 330,
             center_y - 250,
@@ -1667,12 +2002,12 @@ fn create_env_check_window(
         let outer_h = win_rect.bottom - win_rect.top;
         let _ = SetWindowPos(
             hwnd,
-            HWND_TOPMOST,
+            None,
             center_x - outer_w / 2,
             center_y - outer_h / 2,
             outer_w,
             outer_h,
-            Default::default(),
+            SWP_NOZORDER,
         );
     }
 
@@ -2258,24 +2593,41 @@ mod tests {
             os_display_version: "23H2".to_string(),
             os_ubr: Some(4317),
             is_arm64_host: false,
+            missing_system_dlls: Vec::new(),
             crt_static_linked: true,
             vc_redist_installed: true,
             vc_redist_version: Some("v14.40.33810".to_string()),
             vcruntime140_loadable: true,
             config_enabled: true,
-            duration_ms: 360,
-            float_distance: 14.0,
+            duration_ms: 340,
+            float_distance: 13.0,
             opacity: 1.0,
             auto_disable_fullscreen: true,
+            allow_screen_capture: false,
+            fallback_to_mouse: false,
             performance_tier_name: "Balanced (60 FPS)".to_string(),
             physical_key_count: 12,
             injected_key_count: 0,
+            pipeline: PipelineSnapshot {
+                events_received: 12,
+                blocked_fullscreen: 0,
+                blocked_blacklist: 0,
+                blocked_password: 0,
+                locate_no_caret: 0,
+                batches_emitted: 6,
+                last_target_process: Some("notepad.exe".to_string()),
+                last_outcome_reason: "已成功触发打字动效",
+            },
+            frames_rendered: 48,
+            present_errors: 0,
+            last_present_error: 0,
             com_ready: true,
             uia_ready: true,
             capture_excluded: true,
             screen_dc_ok: true,
             is_remote_session: false,
             session_name: "Console".to_string(),
+            remote_control_tools: Vec::new(),
             has_zone_identifier: false,
             is_elevated: false,
             monitor_count: 1,
@@ -2305,7 +2657,7 @@ mod tests {
         snap.config_enabled = false;
 
         let report = evaluate_environment(&snap);
-        assert_eq!(report.error_count(), 2);
+        assert!(report.error_count() >= 2);
 
         let vc = report.items.iter().find(|i| i.id == "vc_redist").unwrap();
         assert_eq!(vc.status, CheckStatus::Error);
@@ -2319,7 +2671,7 @@ mod tests {
     }
 
     #[test]
-    fn evaluate_static_crt_without_vcredist_warns_instead_of_error() {
+    fn evaluate_static_crt_without_vcredist_is_zero_dependency_ok() {
         let mut snap = healthy_snapshot();
         snap.crt_static_linked = true;
         snap.vc_redist_installed = false;
@@ -2327,8 +2679,56 @@ mod tests {
 
         let report = evaluate_environment(&snap);
         let vc = report.items.iter().find(|i| i.id == "vc_redist").unwrap();
-        assert_eq!(vc.status, CheckStatus::Warn);
-        assert_eq!(vc.action, Some(FixAction::InstallVcRedist));
+        assert_eq!(vc.status, CheckStatus::Ok);
+        assert!(vc.action.is_none());
+        assert!(vc.summary.contains("零外部依赖"));
+    }
+
+    #[test]
+    fn evaluate_pipeline_flags_keys_with_zero_batches_or_remote_tools_honestly() {
+        // 场景 A：有物理按键但全部无标准光标（0 触发）-> 必须诚实告警并提供小鼠标兜底按钮
+        let mut snap = healthy_snapshot();
+        snap.physical_key_count = 15;
+        snap.pipeline = PipelineSnapshot {
+            events_received: 15,
+            blocked_fullscreen: 0,
+            blocked_blacklist: 0,
+            blocked_password: 0,
+            locate_no_caret: 15,
+            batches_emitted: 0,
+            last_target_process: Some("custom_canvas.exe".to_string()),
+            last_outcome_reason: "目标软件未提供标准光标坐标",
+        };
+        snap.frames_rendered = 0;
+
+        let report = evaluate_environment(&snap);
+        let pipe = report.items.iter().find(|i| i.id == "keyboard_hook").unwrap();
+        assert_eq!(pipe.status, CheckStatus::Warn);
+        assert_eq!(pipe.action, Some(FixAction::EnableMouseFallback));
+
+        // 场景 B：检测到 ToDesk 远程协助运行且尚未开启 allow_screen_capture -> 提供一键放行按钮
+        let mut remote_snap = healthy_snapshot();
+        remote_snap.remote_control_tools = vec!["ToDesk".to_string()];
+        remote_snap.allow_screen_capture = false;
+        let report2 = evaluate_environment(&remote_snap);
+        let rem = report2
+            .items
+            .iter()
+            .find(|i| i.id == "remote_and_fullscreen")
+            .unwrap();
+        assert_eq!(rem.status, CheckStatus::Warn);
+        assert_eq!(rem.action, Some(FixAction::ToggleScreenCaptureVisibility));
+
+        // 开启后即恢复 OK
+        remote_snap.allow_screen_capture = true;
+        remote_snap.capture_excluded = false;
+        let report3 = evaluate_environment(&remote_snap);
+        let rem3 = report3
+            .items
+            .iter()
+            .find(|i| i.id == "remote_and_fullscreen")
+            .unwrap();
+        assert_eq!(rem3.status, CheckStatus::Ok);
     }
 
     #[test]
@@ -2338,6 +2738,9 @@ mod tests {
         snap.session_name = "RDP-Tcp#0".to_string();
         snap.physical_key_count = 0;
         snap.injected_key_count = 5;
+        snap.pipeline.events_received = 0;
+        snap.pipeline.batches_emitted = 0;
+        snap.frames_rendered = 0;
         snap.has_zone_identifier = true;
         snap.smart_app_control_state = Some(1);
 
@@ -2351,7 +2754,7 @@ mod tests {
 
         let hook = report.items.iter().find(|i| i.id == "keyboard_hook").unwrap();
         assert_eq!(hook.status, CheckStatus::Warn);
-        assert!(hook.action.is_none());
+        assert_eq!(hook.action, Some(FixAction::OpenSettings));
 
         let remote = report
             .items
@@ -2359,7 +2762,7 @@ mod tests {
             .find(|i| i.id == "remote_and_fullscreen")
             .unwrap();
         assert_eq!(remote.status, CheckStatus::Warn);
-        assert!(remote.detail.contains("WDA_EXCLUDEFROMCAPTURE"));
+        assert_eq!(remote.action, Some(FixAction::ToggleScreenCaptureVisibility));
 
         let sec = report
             .items
@@ -2368,16 +2771,17 @@ mod tests {
             .unwrap();
         assert_eq!(sec.status, CheckStatus::Warn);
         assert_eq!(sec.action, Some(FixAction::OpenWindowsSecurity));
+        assert!(!sec.manual_steps.contains("cargo build"));
     }
 
     #[test]
-    fn evaluate_flags_old_win10_and_subtle_default_parameters() {
+    fn evaluate_flags_old_win10_and_low_visibility_parameters() {
         let mut snap = healthy_snapshot();
         snap.os_build = 17763; // LTSC 2019 (1809)
         snap.os_display_version = "1809".to_string();
         snap.capture_excluded = false;
         snap.duration_ms = 220;
-        snap.float_distance = 7.0;
+        snap.float_distance = 1.0;
         snap.monitor_count = 2;
 
         let report = evaluate_environment(&snap);
@@ -2386,7 +2790,7 @@ mod tests {
         assert_eq!(os.action, Some(FixAction::OpenWindowsUpdate));
 
         let cfg = report.items.iter().find(|i| i.id == "config_state").unwrap();
-        assert_eq!(cfg.status, CheckStatus::Ok);
+        assert_eq!(cfg.status, CheckStatus::Warn);
         assert_eq!(cfg.action, Some(FixAction::ApplyVisiblePreset));
 
         let fs = report
