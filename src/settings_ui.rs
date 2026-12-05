@@ -29,14 +29,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowPos,
     SetWindowTextW, ShowWindow, BS_PUSHBUTTON, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORSTATIC, WM_HSCROLL, WM_NCDESTROY, WM_SETFONT, WM_USER, WNDCLASSEXW, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_WINDOWEDGE, WS_OVERLAPPED, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE,
+    WM_CTLCOLORSTATIC, WM_HSCROLL, WM_NCDESTROY, WM_SETFONT, WM_USER, WNDCLASSEXW, WS_CAPTION,
+    WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_WINDOWEDGE, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE,
 };
 
 use crate::caret_locator::set_playground_edit_hwnd;
 use crate::config::Config;
-use crate::tray::CMD_OPEN_ENV_CHECK;
+use crate::tray::{CMD_OPEN_ENV_CHECK, CMD_SYNC_UI_STATE};
 use crate::win_raii::{current_module_instance, OwnedFont};
 
 const SETTINGS_CLASS_NAME: PCWSTR = w!("LetterDanceSettingsClass");
@@ -286,7 +286,7 @@ fn create_settings_window(
     let px = |logical: i32| -> i32 { (logical as f32 * s).round() as i32 };
 
     let client_w = px(420);
-    let client_h = px(316);
+    let client_h = px(324);
     let (outer_w, outer_h) = compute_settings_outer_size(client_w, client_h, style, ex_style, dpi);
     // SAFETY: 居中并调整到精确 DPI 缩放尺寸（保持非置顶 Z 序，不遮挡字母浮层）。
     unsafe {
@@ -323,16 +323,16 @@ fn create_settings_window(
     let font = OwnedFont(hfont);
 
     let margin = px(18);
-    // 0. 顶部就绪引导提示 + 内置实时试打体验框
+    // 0. 顶部就绪引导提示 + 内置实时试打体验框（保留充足双行高度避免高分屏换行裁切）
     let _ = create_static_with_id(
         hwnd,
         font.hfont(),
         margin,
         px(14),
         client_w - margin * 2,
-        px(36),
+        px(42),
         0,
-        "已就绪！无需安装额外运行库，直接在下方试打框或任意软件打字即可预览动效，关闭后常驻右下角托盘。",
+        "已就绪！无需安装任何运行库，在下方体验框或任意软件打字即可预览，关闭后常驻托盘。",
         false,
     )?;
 
@@ -347,7 +347,7 @@ fn create_settings_window(
         hwnd,
         font.hfont(),
         label_x,
-        px(60),
+        px(68),
         label_w,
         px(28),
         "试打体验框",
@@ -358,13 +358,9 @@ fn create_settings_window(
             WS_EX_CLIENTEDGE,
             w!("EDIT"),
             w!(""),
-            WS_CHILD
-                | WS_VISIBLE
-                | WS_TABSTOP
-                | WS_BORDER
-                | WINDOW_STYLE(ES_AUTOHSCROLL_STYLE),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL_STYLE),
             ctrl_x,
-            px(56),
+            px(64),
             client_w - margin - ctrl_x,
             px(28),
             hwnd,
@@ -387,7 +383,7 @@ fn create_settings_window(
     set_playground_edit_hwnd(playground_edit.0 as isize);
 
     let row_h = px(40);
-    let mut y = px(102);
+    let mut y = px(110);
 
     // 1. 动画时长 (100 ~ 600 ms, 步进 10 ms -> 10..=60)
     let (slider_duration, val_duration) = create_slider_row(
@@ -779,13 +775,10 @@ unsafe extern "system" fn settings_wnd_proc(
             let ctrl = HWND(lparam.0 as *mut _);
             let should_save = scroll_code == TB_ENDTRACK || scroll_code == TB_THUMBPOSITION;
 
-            SETTINGS_STATE.with(|slot| {
+            let ctrl_to_sync = SETTINGS_STATE.with(|slot| {
                 let guard = slot.borrow();
-                let Some(ref st) = *guard else { return };
-                let mut cfg_guard = match st.config.write() {
-                    Ok(g) => g,
-                    Err(_) => return,
-                };
+                let st = guard.as_ref()?;
+                let mut cfg_guard = st.config.write().ok()?;
 
                 if ctrl == st.slider_duration {
                     let pos = read_slider_pos(st.slider_duration).clamp(10, 60);
@@ -811,27 +804,60 @@ unsafe extern "system" fn settings_wnd_proc(
 
                 if should_save {
                     let _ = cfg_guard.save_to(&st.config_path);
+                    Some(st.control_hwnd)
+                } else {
+                    None
                 }
             });
+            if let Some(ctrl_hwnd) = ctrl_to_sync {
+                if !ctrl_hwnd.0.is_null() {
+                    // SAFETY: 已释放 `SETTINGS_STATE` 借用，异步通知同步诊断窗参数摘要。
+                    unsafe {
+                        let _ = PostMessageW(
+                            ctrl_hwnd,
+                            WM_COMMAND,
+                            WPARAM(CMD_SYNC_UI_STATE as usize),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }
             LRESULT(0)
         }
         WM_COMMAND => {
             let cmd_id = wparam.0 & 0xFFFF;
 
             if cmd_id == IDC_BTN_RESET {
-                SETTINGS_STATE.with(|slot| {
+                let ctrl_to_sync = SETTINGS_STATE.with(|slot| {
                     let guard = slot.borrow();
-                    let Some(ref st) = *guard else { return };
+                    let st = guard.as_ref()?;
                     let def = Config::default();
-                    if let Ok(mut cfg) = st.config.write() {
+                    let res = if let Ok(mut cfg) = st.config.write() {
                         cfg.duration_ms = def.duration_ms;
                         cfg.float_distance = def.float_distance;
                         cfg.jitter_amplitude = def.jitter_amplitude;
                         cfg.jitter_rotation_deg = def.jitter_rotation_deg;
                         let _ = cfg.save_to(&st.config_path);
                         sync_controls_to_config(st, &cfg);
+                        Some(st.control_hwnd)
+                    } else {
+                        None
                     };
+                    res
                 });
+                if let Some(ctrl_hwnd) = ctrl_to_sync {
+                    if !ctrl_hwnd.0.is_null() {
+                        // SAFETY: 已释放 `SETTINGS_STATE` 借用，异步通知同步诊断窗。
+                        unsafe {
+                            let _ = PostMessageW(
+                                ctrl_hwnd,
+                                WM_COMMAND,
+                                WPARAM(CMD_SYNC_UI_STATE as usize),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                }
                 return LRESULT(0);
             }
 
@@ -897,7 +923,7 @@ mod bug_proofs {
         for dpi in [96u32, 144, 192] {
             let s = dpi as f32 / 96.0;
             let cw = (420.0 * s).round() as i32;
-            let ch = (316.0 * s).round() as i32;
+            let ch = (324.0 * s).round() as i32;
             let mut expected = RECT { left: 0, top: 0, right: cw, bottom: ch };
             unsafe {
                 AdjustWindowRectExForDpi(&mut expected, style, false, ex_style, dpi).unwrap();

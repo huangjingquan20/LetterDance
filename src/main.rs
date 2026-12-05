@@ -167,6 +167,25 @@ thread_local! {
     static APP_CTX: RefCell<Option<Rc<RefCell<AppContext>>>> = const { RefCell::new(None) };
 }
 
+fn has_minimized_arg<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter()
+        .skip(1)
+        .any(|a| matches!(a.as_ref(), "--autostart" | "--minimized"))
+}
+
+fn has_open_diag_arg<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter().skip(1).any(|a| a.as_ref() == "--open-diag")
+}
+
+#[allow(dead_code)]
 fn has_welcome_arg<I, S>(args: I) -> bool
 where
     I: IntoIterator<Item = S>,
@@ -291,7 +310,8 @@ fn main() {
     // 2. 单实例互斥锁保护；若带 `--wait-pid`（提权重启移交），短暂等待旧实例退出释放锁；
     //    若为普通重复双击启动，则唤醒已运行的后台实例弹出试打体验窗后再退出。
     let wait_handoff = parse_wait_pid_arg(std::env::args()).is_some();
-    let welcome_requested = has_welcome_arg(std::env::args());
+    let start_minimized = has_minimized_arg(std::env::args());
+    let open_diag_requested = has_open_diag_arg(std::env::args());
     let Some(_single_instance) = acquire_single_instance_mutex(wait_handoff) else {
         if !wait_handoff {
             notify_existing_instance_to_show_ui();
@@ -299,8 +319,8 @@ fn main() {
         return;
     };
 
-    // 3. 加载或生成本地 `config.toml`，并判断是否首次运行。
-    let (initial_cfg, config_path, is_first_run) = Config::load_or_create_with_status();
+    // 3. 加载或生成本地 `config.toml`（确保手动启动一律弹出交互体验窗，不受旧配置文件影响）。
+    let (initial_cfg, config_path, _is_first_run) = Config::load_or_create_with_status();
     let initial_enabled = initial_cfg.enabled;
     let initial_exclude_capture = !initial_cfg.allow_screen_capture;
     let enabled_flag = Arc::new(AtomicBool::new(initial_enabled));
@@ -406,8 +426,23 @@ fn main() {
         }
     };
 
-    // 6.5 首次启动或安装包启动 (`--welcome`) 时，直接弹出内置试打体验窗，让用户立即可见可用。
-    if is_first_run || welcome_requested {
+    // 6.5 根据启动方式决定初始界面：
+    //     - 提权重启 (`--open-diag`) -> 自动打开故障诊断窗确认已进入管理员权限；
+    //     - 开机自启 / 静默参数 (`--autostart` / `--minimized`) -> 静默驻留托盘；
+    //     - 任何常规手动双击（无论是否首次运行）-> 立即打开试打体验窗，彻底告别“双击毫无反应”。
+    if open_diag_requested {
+        let (cfg, path, flag, ctrl_hwnd, cap_excluded) = {
+            let state = ctx.borrow();
+            (
+                Arc::clone(&state.config),
+                state.config_path.clone(),
+                Arc::clone(&state.enabled_flag),
+                state.control_hwnd,
+                state.capture_excluded,
+            )
+        };
+        open_or_focus_env_check(cfg, path, flag, ctrl_hwnd, cap_excluded);
+    } else if !start_minimized {
         let (cfg, path, ctrl_hwnd) = {
             let state = ctx.borrow();
             (
@@ -740,6 +775,11 @@ mod tests {
         );
         assert!(!has_welcome_arg(["letter_dance.exe"]));
         assert!(has_welcome_arg(["letter_dance.exe", "--welcome"]));
+        assert!(!has_minimized_arg(["letter_dance.exe"]));
+        assert!(has_minimized_arg(["letter_dance.exe", "--autostart"]));
+        assert!(has_minimized_arg(["letter_dance.exe", "--minimized"]));
+        assert!(!has_open_diag_arg(["letter_dance.exe"]));
+        assert!(has_open_diag_arg(["letter_dance.exe", "--wait-pid", "123", "--open-diag"]));
     }
 
     #[test]

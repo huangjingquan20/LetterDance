@@ -558,6 +558,21 @@ fn eval_keyboard_hook(snap: &EnvSnapshot) -> CheckItem {
                 action: Some(FixAction::OpenSettings),
                 manual_steps: "请在非密码的普通输入框或内置试打体验窗中打字验证。".to_string(),
             }
+        } else if p.events_received == 0 {
+            CheckItem {
+                id: "keyboard_hook",
+                name: "按键捕获与动效实测流水线",
+                status: CheckStatus::Warn,
+                summary: format!(
+                    "钩子已捕获 {} 次物理按键，尚未在文本输入框内试打",
+                    snap.physical_key_count
+                ),
+                detail: format!(
+                    "{pipeline_trace}\n\n全局键盘钩子已收到物理按键（如快捷键、Esc、切换窗口或调整滑块），但尚未观测到向普通文本框提交可见字符。"
+                ),
+                action: Some(FixAction::OpenSettings),
+                manual_steps: "请直接点击下方「打开试打体验窗立即测试」，在试打框中输入任意字母或汉字，再点「重新检测」核实实测计数。".to_string(),
+            }
         } else {
             let (action, hint) = if !snap.is_elevated {
                 (
@@ -579,7 +594,7 @@ fn eval_keyboard_hook(snap: &EnvSnapshot) -> CheckItem {
                     snap.physical_key_count
                 ),
                 detail: format!(
-                    "{pipeline_trace}\n\n可能仅按下了功能/快捷键或当前焦点处于系统置顶桌面，尚未在常规可编辑文本区完成一次落字捕获。"
+                    "{pipeline_trace}\n\n当前焦点窗口可能尚未进入常规可编辑文本区或正在使用自定义快捷键。"
                 ),
                 action,
                 manual_steps: hint.to_string(),
@@ -1636,9 +1651,9 @@ fn execute_fix_action(
                     should_refresh: false,
                 };
             };
-            // SAFETY: 获取当前 PID 传给提权新实例 `--wait-pid`，避免单实例互斥锁竞态退出。
+            // SAFETY: 获取当前 PID 传给提权新实例 `--wait-pid` 并附带 `--open-diag`，确保提权后直接看到最新诊断结果。
             let pid = unsafe { GetCurrentProcessId() };
-            let args = format!("--wait-pid {pid}");
+            let args = format!("--wait-pid {pid} --open-diag");
             let exe_str = exe.display().to_string();
             if shell_execute_ok(w!("runas"), &exe_str, Some(&args)) {
                 // SAFETY: 提权新进程已拉起，异步请求当前实例退出释放互斥锁。
@@ -2705,6 +2720,31 @@ mod tests {
         let pipe = report.items.iter().find(|i| i.id == "keyboard_hook").unwrap();
         assert_eq!(pipe.status, CheckStatus::Warn);
         assert_eq!(pipe.action, Some(FixAction::EnableMouseFallback));
+
+        // 场景 A-2：仅按了 Esc / Shift / 设置控件按键导致 physical_key_count > 0 但 events_received == 0
+        // 绝不应误导用户点“以管理员身份重启”，而应直接引导去试打体验窗测试。
+        let mut hotkey_only_snap = healthy_snapshot();
+        hotkey_only_snap.is_elevated = false;
+        hotkey_only_snap.physical_key_count = 4;
+        hotkey_only_snap.pipeline = PipelineSnapshot {
+            events_received: 0,
+            blocked_fullscreen: 0,
+            blocked_blacklist: 0,
+            blocked_password: 0,
+            locate_no_caret: 0,
+            batches_emitted: 0,
+            last_target_process: None,
+            last_outcome_reason: "等待输入",
+        };
+        hotkey_only_snap.frames_rendered = 0;
+        let report_hotkey = evaluate_environment(&hotkey_only_snap);
+        let hk_item = report_hotkey
+            .items
+            .iter()
+            .find(|i| i.id == "keyboard_hook")
+            .unwrap();
+        assert_eq!(hk_item.status, CheckStatus::Warn);
+        assert_eq!(hk_item.action, Some(FixAction::OpenSettings));
 
         // 场景 B：检测到 ToDesk 远程协助运行且尚未开启 allow_screen_capture -> 提供一键放行按钮
         let mut remote_snap = healthy_snapshot();

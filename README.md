@@ -34,7 +34,7 @@
    - **`LetterDance-v*-windows-x64.exe`**: Standalone single-file executable (zero dependencies, double-click to run).
    - **`LetterDance-v*-windows-x64.zip`**: Portable green archive containing `letter_dance.exe` and optional diagnostics helpers.
 2. **Instant Experience & System Tray**:
-   - **First launch / Re-opening the shortcut**: Automatically brings up the **Settings & Typing Playground** window where you can test typing immediately.
+   - **Manual Launch / Shortcut / Re-opening**: Always opens the **Settings & Typing Playground** window immediately with your cursor ready to test typing; closing the window keeps LetterDance running quietly in the system tray (while **Launch at Startup** automatically starts minimized in the tray via `--autostart`).
    - **Left-click / Double-click tray icon**: Open **Settings & Typing Playground** to preview typing or tweak duration, rise distance, horizontal jitter, and rotation jitter (`Tab` / `Esc` supported).
    - **Middle-click tray icon**: Quickly pause or resume typing animations.
    - **Right-click tray icon**: Toggle animation, open **Settings & Typing Playground (`参数设置与试打体验…`)**, open **Status & Diagnostics (`运行状态与故障诊断…`)**, switch Performance Tier, open `config.toml`, toggle Launch at Startup, or exit.
@@ -107,7 +107,7 @@ Licensed under the [MIT License](LICENSE).
    - **`LetterDance-v*-windows-x64.exe`**：免安装绿色单文件版（同样零依赖，双击即用）。
    - **`LetterDance-v*-windows-x64.zip`**：绿色便携压缩包（内含 `letter_dance.exe` 与可选诊断脚本）。
 2. **上手体验与托盘操作**：
-   - **首次启动或再次双击快捷方式**：会自动弹出**参数设置与试打体验**窗口，光标直接落在试打框内，敲几个字即可确认生效；关闭窗口后程序常驻桌面右下角系统托盘。
+   - **任何手动双击或快捷方式打开**：都会立即弹出**参数设置与试打体验**窗口，光标直接落在试打框内，敲几个字即可确认生效；关闭窗口后程序常驻桌面右下角系统托盘（通过「开机自动启动」随系统登录时会直接静默进入托盘）。
    - **左键单击 / 双击托盘图标**：打开参数设置与试打体验窗，实时调节动画时长、上浮距离、水平微抖幅度与旋转角度（支持 `Tab` 切换焦点、`Esc` 关闭）。
    - **中键单击托盘图标**：快速暂停或恢复动效。
    - **右键托盘图标**：开关动效、打开**参数设置与试打体验…**、打开**运行状态与故障诊断…**、切换性能档位、打开 `config.toml`、设置开机自启或退出程序。

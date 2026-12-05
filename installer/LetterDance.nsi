@@ -112,6 +112,11 @@ Section "$(STR_SEC_CORE)" SecCore
   CreateShortcut "$SMPROGRAMS\LetterDance\$(STR_SM_UNINSTALL).lnk" "$INSTDIR\Uninstall.exe"
 
   WriteRegStr HKCU "Software\LetterDance" "InstallDir" "$INSTDIR"
+  ; 若用户此前用旧版下载目录 exe 开启过开机自启，自动迁移为新安装路径并静默托盘启动
+  ReadRegStr $2 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LetterDance"
+  ${If} $2 != ""
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LetterDance" '"$INSTDIR\letter_dance.exe" --autostart'
+  ${EndIf}
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LetterDance" "DisplayName" "LetterDance"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LetterDance" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LetterDance" "Publisher" "LetterDance"
@@ -127,7 +132,7 @@ Section "$(STR_SEC_DESKTOP)" SecDesktop
 SectionEnd
 
 Section /o "$(STR_SEC_AUTOSTART)" SecAutostart
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LetterDance" '"$INSTDIR\letter_dance.exe"'
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LetterDance" '"$INSTDIR\letter_dance.exe" --autostart'
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN

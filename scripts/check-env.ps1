@@ -430,7 +430,7 @@ if ($sessionName -match "^(RDP|ICA)-") {
 }
 
 # 6. 检查后台冲突进程 & config.toml 状态
-$runningProcs = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -eq "letter_dance" -or $_.ProcessName -like "LetterDance-*" })
+$runningProcs = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -eq "letter_dance" -or ($_.ProcessName -like "LetterDance-*" -and $_.ProcessName -notlike "*-Setup") })
 if ($runningProcs.Count -gt 0) {
     $procIds = ($runningProcs | ForEach-Object { $_.Id }) -join ", "
     Write-ResultLine -Level "WARN" -Title "检测到已有 LetterDance 正在运行 (PID: $procIds)" -Detail "在旧实例未退出时再右键 exe 点「以管理员身份运行」会因单实例互斥锁立即静默退出！"

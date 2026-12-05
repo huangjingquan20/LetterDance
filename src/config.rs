@@ -321,7 +321,7 @@ pub fn set_autostart(enable: bool) -> windows::core::Result<()> {
 
     if enable {
         let exe = std::env::current_exe().map_err(|_| windows::core::Error::from_win32())?;
-        let quoted = format!("\"{}\"", exe.display());
+        let quoted = format!("\"{}\" --autostart", exe.display());
         let mut wide: Vec<u16> = quoted.encode_utf16().collect();
         wide.push(0);
         // SAFETY: `wide` 为以 NUL 结尾的 UTF-16 切片，按字节切片传入 `RegSetValueExW`。
