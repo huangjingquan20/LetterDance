@@ -70,7 +70,8 @@ use crate::input_hook::{injected_key_event_count, physical_key_event_count};
 use crate::overlay::{last_present_error_code, present_error_count, rendered_frame_count};
 use crate::tray::{CMD_EXIT, CMD_OPEN_PLAYGROUND, CMD_SYNC_UI_STATE};
 use crate::win_raii::{
-    current_module_instance, ComGuard, OwnedFont, OwnedHandle, OwnedRegKey, ScreenDcGuard,
+    current_module_instance, load_app_icon, ComGuard, OwnedFont, OwnedHandle, OwnedRegKey,
+    ScreenDcGuard,
 };
 
 const ENV_CHECK_CLASS_NAME: PCWSTR = w!("LetterDanceEnvCheckClass");
@@ -1969,6 +1970,8 @@ fn create_env_check_window(
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(env_check_wnd_proc),
         hInstance: hinstance,
+        hIcon: load_app_icon(hinstance, false),
+        hIconSm: load_app_icon(hinstance, true),
         hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as *mut _),
         lpszClassName: ENV_CHECK_CLASS_NAME,
         ..Default::default()

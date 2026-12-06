@@ -486,6 +486,43 @@ pub fn current_module_instance() -> HINSTANCE {
     HINSTANCE(hmodule.0)
 }
 
+/// 构造 Win32 `MAKEINTRESOURCEW(id)` 整数资源序数指针（精确保持低 16 位序数值，
+/// 避免误用 `ptr::dangling::<u16>()` 导致地址变成 `align_of::<u16>() == 2`）。
+#[inline]
+const fn make_int_resource_w(id: u16) -> windows::core::PCWSTR {
+    windows::core::PCWSTR(ptr::without_provenance(id as usize))
+}
+
+/// 从可执行文件内嵌资源 (ID=1) 加载共享应用图标供 `WNDCLASSEXW` 使用；
+/// 使用 `LR_SHARED` 标志，无需也不应手动调用 `DestroyIcon`。
+pub fn load_app_icon(hinstance: HINSTANCE, small: bool) -> HICON {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, LoadImageW, IMAGE_ICON, LR_SHARED, SM_CXICON, SM_CXSMICON, SM_CYICON,
+        SM_CYSMICON,
+    };
+    let (cx, cy) = if small {
+        // SAFETY: `GetSystemMetrics` 为无副作用只读系统尺寸查询。
+        unsafe { (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)) }
+    } else {
+        // SAFETY: `GetSystemMetrics` 为无副作用只读系统尺寸查询。
+        unsafe { (GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON)) }
+    };
+    // SAFETY: `make_int_resource_w(1)` 对应 `MAKEINTRESOURCEW(1)`，`LR_SHARED` 返回系统托管共享句柄。
+    match unsafe {
+        LoadImageW(
+            hinstance,
+            make_int_resource_w(1),
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_SHARED,
+        )
+    } {
+        Ok(h) => HICON(h.0),
+        Err(_) => HICON::default(),
+    }
+}
+
 // ===================== 缺陷复现测试（在原始代码 9bceaaa 上失败，修复后通过） =====================
 #[cfg(test)]
 mod bug_proofs {
@@ -538,5 +575,14 @@ mod bug_proofs {
             assert_eq!(hr, 0);
         }
         assert_eq!(sa_f64.read_f64_vec().unwrap(), vec![10.0, 20.0, 30.0, 40.0]);
+    }
+
+    #[test]
+    fn load_app_icon_handles_missing_resource_gracefully() {
+        assert_eq!(make_int_resource_w(1).0 as usize, 1);
+        assert_eq!(make_int_resource_w(14).0 as usize, 14);
+        let hinst = current_module_instance();
+        let _big = load_app_icon(hinst, false);
+        let _small = load_app_icon(hinst, true);
     }
 }

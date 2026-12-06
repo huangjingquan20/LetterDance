@@ -33,6 +33,10 @@ pub const WM_APP_TRAY: u32 = WM_APP + 1;
 pub const WM_APP_WAKE: u32 = WM_APP + 2;
 /// 重复启动新实例时通知已运行实例唤起主体验窗的消息 ID。
 pub const WM_APP_ACTIVATE_UI: u32 = WM_APP + 3;
+/// 安装/升级/卸载程序向已运行实例（含管理员权限实例）发送的优雅退出请求消息 ID。
+pub const WM_APP_REQUEST_EXIT: u32 = WM_APP + 4;
+/// 配合 `WM_APP_REQUEST_EXIT` 校验的魔数 (`"LDEX"`)，避免无关广播消息误触发退出。
+pub const EXIT_REQUEST_MAGIC: usize = 0x4C44_4558;
 
 const TRAY_ICON_UID: u32 = 1001;
 pub const HOTKEY_TOGGLE_ID: i32 = 1;

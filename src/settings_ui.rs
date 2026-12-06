@@ -37,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::caret_locator::set_playground_edit_hwnd;
 use crate::config::Config;
 use crate::tray::{CMD_OPEN_ENV_CHECK, CMD_SYNC_UI_STATE};
-use crate::win_raii::{current_module_instance, OwnedFont};
+use crate::win_raii::{current_module_instance, load_app_icon, OwnedFont};
 
 const SETTINGS_CLASS_NAME: PCWSTR = w!("LetterDanceSettingsClass");
 const TBM_GETPOS_MSG: u32 = WM_USER;
@@ -248,6 +248,8 @@ fn create_settings_window(
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(settings_wnd_proc),
         hInstance: hinstance,
+        hIcon: load_app_icon(hinstance, false),
+        hIconSm: load_app_icon(hinstance, true),
         hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as *mut _),
         lpszClassName: SETTINGS_CLASS_NAME,
         ..Default::default()

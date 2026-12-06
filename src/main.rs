@@ -42,10 +42,10 @@ use windows::Win32::UI::Shell::NIN_SELECT;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
     DispatchMessageW, FindWindowW, GetMessageW, GetWindowThreadProcessId, IsChild,
-    IsDialogMessageW, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, TranslateMessage, MSG, MSGFLT_ALLOW, PM_REMOVE, QS_ALLINPUT, WM_COMMAND,
-    WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MBUTTONUP,
-    WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED,
+    IsDialogMessageW, MessageBoxW, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, TranslateMessage, MB_ICONERROR, MB_OK, MSG, MSGFLT_ALLOW,
+    PM_REMOVE, QS_ALLINPUT, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 use animator::Animator;
@@ -59,7 +59,8 @@ use tray::{
     open_config_file, TrayManager, CMD_EXIT, CMD_OPEN_CONFIG, CMD_OPEN_ENV_CHECK,
     CMD_OPEN_PLAYGROUND, CMD_OPEN_SETTINGS, CMD_RELOAD_CONFIG, CMD_SYNC_UI_STATE,
     CMD_TIER_BALANCED, CMD_TIER_ECO, CMD_TIER_HIGH, CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_ENABLED,
-    HOTKEY_TOGGLE_ID, WM_APP_ACTIVATE_UI, WM_APP_TRAY, WM_APP_WAKE,
+    EXIT_REQUEST_MAGIC, HOTKEY_TOGGLE_ID, WM_APP_ACTIVATE_UI, WM_APP_REQUEST_EXIT, WM_APP_TRAY,
+    WM_APP_WAKE,
 };
 use win_raii::{current_module_instance, OwnedHandle, OwnedWindow};
 
@@ -298,7 +299,78 @@ fn acquire_single_instance_mutex(wait_for_handoff: bool) -> Option<OwnedHandle> 
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WriteDefaultConfigArg {
+    Absent,
+    Path(PathBuf),
+    Invalid,
+}
+
+fn parse_write_default_config_arg<I, S>(args: I) -> WriteDefaultConfigArg
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut iter = args.into_iter().skip(1);
+    while let Some(arg) = iter.next() {
+        let s = arg.as_ref();
+        if s == "--write-default-config" {
+            let Some(next) = iter.next() else {
+                return WriteDefaultConfigArg::Invalid;
+            };
+            let trimmed = next.as_ref().trim();
+            if !trimmed.is_empty() {
+                return WriteDefaultConfigArg::Path(PathBuf::from(trimmed));
+            }
+            return WriteDefaultConfigArg::Invalid;
+        }
+        if let Some(rest) = s.strip_prefix("--write-default-config=") {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                return WriteDefaultConfigArg::Path(PathBuf::from(trimmed));
+            }
+            return WriteDefaultConfigArg::Invalid;
+        }
+    }
+    WriteDefaultConfigArg::Absent
+}
+
+fn is_valid_exit_request_wparam(wparam: WPARAM) -> bool {
+    wparam.0 == EXIT_REQUEST_MAGIC
+}
+
+fn show_startup_error_dialog(detail: &str) {
+    use windows::core::HSTRING;
+    let title = HSTRING::from("LetterDance 启动失败");
+    let body = HSTRING::from(format!(
+        "LetterDance 初始化失败，无法启动打字动效：\n\n{detail}\n\n\
+         排查建议：\n\
+         1. 请确认系统为 Windows 10 (1703+) 或 Windows 11 64 位版本；\n\
+         2. 若安装了 360 / 火绒 / 电脑管家等安全软件，请将 letter_dance.exe 加入信任白名单后重试。"
+    ));
+    // SAFETY: 仅在手动启动致命初始化失败时弹出标准模态错误提示框。
+    unsafe {
+        let _ = MessageBoxW(None, &body, &title, MB_OK | MB_ICONERROR);
+    }
+}
+
 fn main() {
+    // 0. 打包/构建辅助模式：导出与当前 `Config::default()` 完全一致的默认 `config.toml` 后立即退出，
+    //    避免打包脚本手工维护重复配置模板导致漂移；若传入该开关但缺失有效路径则快速以非零码退出，
+    //    绝不误启动 GUI 常驻主程序导致构建脚本挂起。
+    match parse_write_default_config_arg(std::env::args()) {
+        WriteDefaultConfigArg::Absent => {}
+        WriteDefaultConfigArg::Path(out_path) => {
+            if Config::default().save_to(&out_path).is_err() {
+                std::process::exit(1);
+            }
+            return;
+        }
+        WriteDefaultConfigArg::Invalid => {
+            std::process::exit(1);
+        }
+    }
+
     // 1. 最早阶段启用 Per-Monitor V2 DPI 感知，并在 Win10 1607 等旧系统上自动回退 V1。
     // SAFETY: 进程尚未创建任何窗口前调用 `SetProcessDpiAwarenessContext`。
     unsafe {
@@ -340,7 +412,7 @@ fn main() {
         let _ = RegisterClassExW(&wc);
     }
 
-    // SAFETY: 创建不可见的控制消息窗口（不调用 `ShowWindow`），并放行同会话重开唤醒消息 `WM_APP_ACTIVATE_UI`。
+    // SAFETY: 创建不可见的控制消息窗口（不调用 `ShowWindow`），并放行跨完整性级别的唤醒与优雅退出消息。
     let control_hwnd = match unsafe {
         CreateWindowExW(
             Default::default(),
@@ -361,15 +433,28 @@ fn main() {
             let _ = unsafe {
                 ChangeWindowMessageFilterEx(h, WM_APP_ACTIVATE_UI, MSGFLT_ALLOW, None)
             };
+            let _ = unsafe {
+                ChangeWindowMessageFilterEx(h, WM_APP_REQUEST_EXIT, MSGFLT_ALLOW, None)
+            };
             OwnedWindow(h)
         }
-        Err(_) => return,
+        Err(err) => {
+            if !start_minimized {
+                show_startup_error_dialog(&format!("无法创建主控窗口：{err}"));
+            }
+            return;
+        }
     };
 
     // 5. 初始化 Direct2D 透明浮层与 Win32 系统托盘。
     let overlay = match OverlayRenderer::new_with_capture_exclusion(initial_exclude_capture) {
         Ok(o) => o,
-        Err(_) => return,
+        Err(err) => {
+            if !start_minimized {
+                show_startup_error_dialog(&format!("初始化 Direct2D / 透明浮层失败：{err}"));
+            }
+            return;
+        }
     };
     let capture_excluded = overlay.is_capture_excluded();
     let tray = TrayManager::new(control_hwnd.hwnd(), initial_enabled).ok();
@@ -411,17 +496,23 @@ fn main() {
         WM_APP_WAKE,
     ) {
         Ok(h) => h,
-        Err(_) => {
+        Err(err) => {
             APP_CTX.with(|slot| *slot.borrow_mut() = None);
+            if !start_minimized {
+                show_startup_error_dialog(&err);
+            }
             return;
         }
     };
 
     let mut hook_handle = match InputHookHandle::start(key_tx, enabled_flag) {
         Ok(h) => h,
-        Err(_) => {
+        Err(err) => {
             drop(locator_handle);
             APP_CTX.with(|slot| *slot.borrow_mut() = None);
+            if !start_minimized {
+                show_startup_error_dialog(&err);
+            }
             return;
         }
     };
@@ -733,6 +824,14 @@ unsafe extern "system" fn control_wnd_proc(
                 open_or_focus_settings(cfg, path, ctrl_hwnd, true);
                 handled = true;
             }
+            WM_APP_REQUEST_EXIT => {
+                if is_valid_exit_request_wparam(wparam) {
+                    rc.borrow_mut().should_quit = true;
+                    // SAFETY: 允许安装/卸载程序跨完整性级别请求当前实例优雅退出，避免升级或卸载残留。
+                    unsafe { PostQuitMessage(0) };
+                    handled = true;
+                }
+            }
             WM_APP_WAKE => {
                 handled = true;
             }
@@ -780,6 +879,40 @@ mod tests {
         assert!(has_minimized_arg(["letter_dance.exe", "--minimized"]));
         assert!(!has_open_diag_arg(["letter_dance.exe"]));
         assert!(has_open_diag_arg(["letter_dance.exe", "--wait-pid", "123", "--open-diag"]));
+        assert_eq!(
+            parse_write_default_config_arg(["letter_dance.exe"]),
+            WriteDefaultConfigArg::Absent
+        );
+        assert_eq!(
+            parse_write_default_config_arg([
+                "letter_dance.exe",
+                "--write-default-config",
+                "out.toml"
+            ]),
+            WriteDefaultConfigArg::Path(PathBuf::from("out.toml"))
+        );
+        assert_eq!(
+            parse_write_default_config_arg([
+                "letter_dance.exe",
+                "--write-default-config=C:\\tmp\\config.toml"
+            ]),
+            WriteDefaultConfigArg::Path(PathBuf::from(r"C:\tmp\config.toml"))
+        );
+        assert_eq!(
+            parse_write_default_config_arg(["letter_dance.exe", "--write-default-config"]),
+            WriteDefaultConfigArg::Invalid
+        );
+        assert_eq!(
+            parse_write_default_config_arg(["letter_dance.exe", "--write-default-config="]),
+            WriteDefaultConfigArg::Invalid
+        );
+        assert_eq!(
+            parse_write_default_config_arg(["letter_dance.exe", "--write-default-config", "   "]),
+            WriteDefaultConfigArg::Invalid
+        );
+        assert!(is_valid_exit_request_wparam(WPARAM(EXIT_REQUEST_MAGIC)));
+        assert!(!is_valid_exit_request_wparam(WPARAM(0)));
+        assert!(!is_valid_exit_request_wparam(WPARAM(CMD_EXIT as usize)));
     }
 
     #[test]
