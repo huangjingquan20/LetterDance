@@ -13,16 +13,17 @@ use std::time::Instant;
 use crossbeam_channel::Sender;
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, ToUnicodeEx, VIRTUAL_KEY, VK_APPS,
-    VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F24,
-    VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NEXT,
-    VK_PACKET, VK_PAUSE, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT,
-    VK_RWIN, VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_UP,
+    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, MapVirtualKeyExW, ToUnicodeEx, HKL,
+    MAPVK_VK_TO_VSC, VIRTUAL_KEY, VK_APPS, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN,
+    VK_END, VK_ESCAPE, VK_F1, VK_F24, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU,
+    VK_LSHIFT, VK_LWIN, VK_MENU, VK_NEXT, VK_NUMLOCK, VK_PACKET, VK_PAUSE, VK_PRIOR, VK_RCONTROL,
+    VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SCROLL, VK_SHIFT, VK_SNAPSHOT,
+    VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
-    PostThreadMessageW, SetWindowsHookExW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, WH_KEYBOARD_LL,
-    WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN,
+    CallNextHookEx, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowThreadProcessId,
+    PostThreadMessageW, SetWindowsHookExW, GUITHREADINFO, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
+    WH_KEYBOARD_LL, WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN,
 };
 
 use crate::win_raii::OwnedHook;
@@ -36,6 +37,8 @@ pub enum KeyPayload {
     SpaceOrCommit,
     /// 退格、删除、方向/导航键、Esc、Tab 或组合快捷键：立即撤除活跃遮罩并更新基线。
     Cancel,
+    /// 前台焦点窗口切换信号（用于在首键到来前预热文本与光标基线，防止首次切窗吞首字）。
+    FocusChanged,
     /// 内部优雅退出信号，用于立即唤醒并终止后台定位线程。
     Shutdown,
 }
@@ -47,6 +50,7 @@ pub struct KeyInputEvent {
     pub fg_hwnd: isize,
     pub fg_tid: u32,
     pub is_vk_packet: bool,
+    pub is_injected: bool,
     pub timestamp: Instant,
 }
 
@@ -58,6 +62,7 @@ struct HookSharedState {
 static HOOK_STATE: OnceLock<HookSharedState> = OnceLock::new();
 static HOOK_PHYSICAL_KEY_COUNT: AtomicU64 = AtomicU64::new(0);
 static HOOK_INJECTED_KEY_COUNT: AtomicU64 = AtomicU64::new(0);
+static HOOK_TRANSLATE_MISS_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// 返回本次运行期间低级键盘钩子捕获到的物理按键按下次数（不记录任何键码或字符）。
 pub fn physical_key_event_count() -> u64 {
@@ -67,6 +72,11 @@ pub fn physical_key_event_count() -> u64 {
 /// 返回本次运行期间捕获到的软件注入按键次数（例如远程桌面或虚拟键盘事件）。
 pub fn injected_key_event_count() -> u64 {
     HOOK_INJECTED_KEY_COUNT.load(Ordering::Relaxed)
+}
+
+/// 返回低级键盘钩子中 `ToUnicodeEx` 未提取到可见字符的次数（用于调试诊断，不记录键码）。
+pub fn translate_miss_count() -> u64 {
+    HOOK_TRANSLATE_MISS_COUNT.load(Ordering::Relaxed)
 }
 
 /// 输入监听线程句柄，负责在退出时发送 `WM_QUIT` 并等待钩子卸载完成。
@@ -154,6 +164,32 @@ impl Drop for InputHookHandle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HookKeyRoute {
+    Ignore,
+    Cancel,
+    VkPacket(u16),
+    SpaceOrCommit,
+    TranslateVk,
+}
+
+#[inline]
+fn classify_hook_key_route(vk: u32, scan_code: u32, has_shortcut_mod: bool) -> HookKeyRoute {
+    if is_pure_modifier_or_function_key(vk) {
+        return HookKeyRoute::Ignore;
+    }
+    if has_shortcut_mod || is_cancel_navigation_key(vk) {
+        return HookKeyRoute::Cancel;
+    }
+    if vk == VK_PACKET.0 as u32 {
+        return HookKeyRoute::VkPacket(scan_code as u16);
+    }
+    if vk == VK_SPACE.0 as u32 || vk == VK_RETURN.0 as u32 {
+        return HookKeyRoute::SpaceOrCommit;
+    }
+    HookKeyRoute::TranslateVk
+}
+
 /// 低级键盘钩子回调：绝对不允许阻塞或执行任何耗时系统调用。
 unsafe extern "system" fn low_level_keyboard_proc(
     n_code: i32,
@@ -176,7 +212,8 @@ unsafe extern "system" fn low_level_keyboard_proc(
 
     // SAFETY: 当 `n_code >= 0` (`HC_ACTION`) 时，`l_param` 指向系统保证有效的 `KBDLLHOOKSTRUCT`。
     let kb = unsafe { &*(l_param.0 as *const KBDLLHOOKSTRUCT) };
-    if (kb.flags.0 & LLKHF_INJECTED.0) != 0 {
+    let is_injected = (kb.flags.0 & LLKHF_INJECTED.0) != 0;
+    if is_injected {
         HOOK_INJECTED_KEY_COUNT.fetch_add(1, Ordering::Relaxed);
     } else {
         HOOK_PHYSICAL_KEY_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -187,9 +224,8 @@ unsafe extern "system" fn low_level_keyboard_proc(
     }
 
     let vk = kb.vkCode;
-
-    // 忽略纯修饰键与纯功能键本身按下（不发出 Cancel 也不触发动效）
-    if is_pure_modifier_or_function_key(vk) {
+    let route = classify_hook_key_route(vk, kb.scanCode, is_shortcut_modifier_down());
+    if route == HookKeyRoute::Ignore {
         return unsafe { CallNextHookEx(None, n_code, w_param, l_param) };
     }
 
@@ -202,62 +238,59 @@ unsafe extern "system" fn low_level_keyboard_proc(
     // SAFETY: 读取前台窗口所属线程 ID 及其键盘布局。
     let fg_tid = unsafe { GetWindowThreadProcessId(fg_hwnd, Some(&mut _pid)) };
 
-    // 1. 若同时按下了 Ctrl / Alt / Win 组合快捷键，或按下了退格/删除/导航键，
-    //    立刻发出 Cancel 通知后台与渲染器撤销当前遮罩（防与滚动/撤销/删字冲突）。
-    if is_shortcut_modifier_down() || is_cancel_navigation_key(vk) {
-        let _ = state.tx.try_send(KeyInputEvent {
-            payload: KeyPayload::Cancel,
-            fg_hwnd: fg_hwnd.0 as isize,
-            fg_tid,
-            is_vk_packet: false,
-            timestamp: Instant::now(),
-        });
-        return unsafe { CallNextHookEx(None, n_code, w_param, l_param) };
-    }
-
-    // 2. `VK_PACKET` 用于部分 IME / 虚拟键盘通过 `KEYEVENTF_UNICODE` 直接发送的 Unicode 字符。
-    if vk == VK_PACKET.0 as u32 {
-        let code_unit = kb.scanCode as u16;
-        if let Some(ch) = char::from_u32(code_unit as u32) {
-            if !ch.is_control() && !ch.is_whitespace() {
+    match route {
+        HookKeyRoute::Ignore => {}
+        HookKeyRoute::Cancel => {
+            let _ = state.tx.try_send(KeyInputEvent {
+                payload: KeyPayload::Cancel,
+                fg_hwnd: fg_hwnd.0 as isize,
+                fg_tid,
+                is_vk_packet: false,
+                is_injected,
+                timestamp: Instant::now(),
+            });
+        }
+        HookKeyRoute::VkPacket(code_unit) => {
+            if let Some(ch) = char::from_u32(code_unit as u32) {
+                if !ch.is_control() && !ch.is_whitespace() {
+                    let _ = state.tx.try_send(KeyInputEvent {
+                        payload: KeyPayload::Char(ch),
+                        fg_hwnd: fg_hwnd.0 as isize,
+                        fg_tid,
+                        is_vk_packet: true,
+                        is_injected,
+                        timestamp: Instant::now(),
+                    });
+                }
+            }
+        }
+        HookKeyRoute::SpaceOrCommit => {
+            // 同时允许物理与注入空格/回车键（适配远程桌面与虚拟键盘）。
+            let _ = state.tx.try_send(KeyInputEvent {
+                payload: KeyPayload::SpaceOrCommit,
+                fg_hwnd: fg_hwnd.0 as isize,
+                fg_tid,
+                is_vk_packet: false,
+                is_injected,
+                timestamp: Instant::now(),
+            });
+        }
+        HookKeyRoute::TranslateVk => {
+            // 在不更改系统键盘状态的前提下，结合前台/焦点线程键盘布局提取可见字符；
+            // 不再丢弃非 VK_PACKET 注入键，兼容 ToDesk/向日葵/RDP/屏幕键盘/改键工具。
+            if let Some(ch) = translate_vk_to_char(vk, kb.scanCode, fg_tid) {
                 let _ = state.tx.try_send(KeyInputEvent {
                     payload: KeyPayload::Char(ch),
                     fg_hwnd: fg_hwnd.0 as isize,
                     fg_tid,
-                    is_vk_packet: true,
+                    is_vk_packet: false,
+                    is_injected,
                     timestamp: Instant::now(),
                 });
+            } else {
+                HOOK_TRANSLATE_MISS_COUNT.fetch_add(1, Ordering::Relaxed);
             }
         }
-        return unsafe { CallNextHookEx(None, n_code, w_param, l_param) };
-    }
-
-    // 忽略由其他程序合成注入的非 `VK_PACKET` 按键，避免自动化脚本触发误特效。
-    if (kb.flags.0 & LLKHF_INJECTED.0) != 0 {
-        return unsafe { CallNextHookEx(None, n_code, w_param, l_param) };
-    }
-
-    // 3. 空格与回车键在英文输入时仅做光标/基线刷新，在中文 IME 输入法中则可能一次上屏整词！
-    if vk == VK_SPACE.0 as u32 || vk == VK_RETURN.0 as u32 {
-        let _ = state.tx.try_send(KeyInputEvent {
-            payload: KeyPayload::SpaceOrCommit,
-            fg_hwnd: fg_hwnd.0 as isize,
-            fg_tid,
-            is_vk_packet: false,
-            timestamp: Instant::now(),
-        });
-        return unsafe { CallNextHookEx(None, n_code, w_param, l_param) };
-    }
-
-    // 4. 在不更改系统键盘状态的前提下，结合前台线程键盘布局提取可见字符。
-    if let Some(ch) = translate_vk_to_char(vk, kb.scanCode, fg_tid) {
-        let _ = state.tx.try_send(KeyInputEvent {
-            payload: KeyPayload::Char(ch),
-            fg_hwnd: fg_hwnd.0 as isize,
-            fg_tid,
-            is_vk_packet: false,
-            timestamp: Instant::now(),
-        });
     }
 
     // SAFETY: 完成轻量处理后立即交还系统钩子链，确保零按键卡顿。
@@ -299,6 +332,8 @@ fn is_pure_modifier_or_function_key(vk: u32) -> bool {
             | VK_LWIN
             | VK_RWIN
             | VK_CAPITAL
+            | VK_NUMLOCK
+            | VK_SCROLL
             | VK_APPS
             | VK_SNAPSHOT
             | VK_PAUSE
@@ -334,6 +369,31 @@ fn is_cancel_navigation_key(vk: u32) -> bool {
     )
 }
 
+fn resolve_foreground_hkl(fg_tid: u32) -> HKL {
+    // SAFETY: 查询前台线程当前活动键盘布局句柄 `HKL`。
+    let mut hkl = unsafe { GetKeyboardLayout(fg_tid) };
+    if hkl.0.is_null() && fg_tid != 0 {
+        let mut gi = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: 对 UWP/宿主窗口，尝试获取真实焦点子控件线程的键盘布局。
+        if unsafe { GetGUIThreadInfo(fg_tid, &mut gi) }.is_ok() && !gi.hwndFocus.0.is_null() {
+            // SAFETY: 查询焦点控件所属线程 ID。
+            let focus_tid = unsafe { GetWindowThreadProcessId(gi.hwndFocus, None) };
+            if focus_tid != 0 {
+                // SAFETY: 读取焦点控件线程键盘布局。
+                hkl = unsafe { GetKeyboardLayout(focus_tid) };
+            }
+        }
+    }
+    if hkl.0.is_null() {
+        // SAFETY: 最终回退当前钩子线程键盘布局（如独立注入会话）。
+        hkl = unsafe { GetKeyboardLayout(0) };
+    }
+    hkl
+}
+
 #[inline]
 fn translate_vk_to_char(vk: u32, scan_code: u32, fg_tid: u32) -> Option<char> {
     let mut key_state = [0u8; 256];
@@ -346,13 +406,18 @@ fn translate_vk_to_char(vk: u32, scan_code: u32, fg_tid: u32) -> Option<char> {
         key_state[VK_CAPITAL.0 as usize] = 0x01;
     }
 
-    // SAFETY: 查询前台输入线程的活动键盘布局句柄 `HKL`。
-    let hkl = unsafe { GetKeyboardLayout(fg_tid) };
+    let hkl = resolve_foreground_hkl(fg_tid);
+    let resolved_scan = if scan_code == 0 {
+        // SAFETY: 为 `scan_code == 0` 的软件注入/无障碍键盘补全标准扫描码，纯只读映射。
+        unsafe { MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, hkl) }
+    } else {
+        scan_code
+    };
     let mut utf16_buf = [0u16; 8];
 
     // SAFETY: `wFlags = 0x4`（Windows 10 1607+ 支持）表示不修改任何内部键盘/死键状态；
     // `key_state` 与 `utf16_buf` 均为长度充足的栈数组。
-    let count = unsafe { ToUnicodeEx(vk, scan_code, &key_state, &mut utf16_buf, 0x4, hkl) };
+    let count = unsafe { ToUnicodeEx(vk, resolved_scan, &key_state, &mut utf16_buf, 0x4, hkl) };
     if count <= 0 {
         return None;
     }
@@ -365,4 +430,51 @@ fn translate_vk_to_char(vk: u32, scan_code: u32, fg_tid: u32) -> Option<char> {
         return None;
     }
     Some(decoded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_classifier_accepts_regular_keys_without_dropping_injected() {
+        assert_eq!(
+            classify_hook_key_route('A' as u32, 0x1E, false),
+            HookKeyRoute::TranslateVk
+        );
+        assert_eq!(
+            classify_hook_key_route(VK_SPACE.0 as u32, 0x39, false),
+            HookKeyRoute::SpaceOrCommit
+        );
+        assert_eq!(
+            classify_hook_key_route(VK_RETURN.0 as u32, 0x1C, false),
+            HookKeyRoute::SpaceOrCommit
+        );
+        assert_eq!(
+            classify_hook_key_route(VK_PACKET.0 as u32, 0x4F60, false),
+            HookKeyRoute::VkPacket(0x4F60)
+        );
+        assert_eq!(
+            classify_hook_key_route('A' as u32, 0x1E, true),
+            HookKeyRoute::Cancel
+        );
+        assert_eq!(
+            classify_hook_key_route(VK_BACK.0 as u32, 0x0E, false),
+            HookKeyRoute::Cancel
+        );
+        assert_eq!(
+            classify_hook_key_route(VK_LSHIFT.0 as u32, 0x2A, false),
+            HookKeyRoute::Ignore
+        );
+        assert_eq!(
+            classify_hook_key_route(VK_NUMLOCK.0 as u32, 0x45, false),
+            HookKeyRoute::Ignore
+        );
+    }
+
+    #[test]
+    fn translate_vk_resolves_scan_code_zero_ascii_letter() {
+        let ch = translate_vk_to_char('A' as u32, 0, 0);
+        assert!(matches!(ch, Some('a') | Some('A')), "got {ch:?}");
+    }
 }

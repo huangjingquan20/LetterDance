@@ -45,6 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::animator::{Animator, ParticleSnapshot};
 use crate::capture::{CapturedGlyph, ScreenRect};
+use crate::debug_log;
 use crate::win_raii::{current_module_instance, LayeredSurface, OwnedWindow};
 
 const OVERLAY_CLASS_NAME: PCWSTR = w!("LetterDanceOverlayClass");
@@ -137,6 +138,17 @@ impl OverlayRenderer {
         } else {
             false
         };
+        if debug_log::is_enabled() {
+            debug_log::log_event(
+                "OVERLAY",
+                &format!(
+                    "init hwnd=0x{:x} exclude_req={} wda_active={}",
+                    window.hwnd().0 as isize,
+                    exclude_from_capture,
+                    display_affinity_ok
+                ),
+            );
+        }
 
         // SAFETY: 创建单线程 Direct2D 工厂。
         let d2d_factory: ID2D1Factory =
@@ -217,6 +229,12 @@ impl OverlayRenderer {
         ) {
             OVERLAY_PRESENT_ERRORS.fetch_add(1, Ordering::Relaxed);
             OVERLAY_LAST_PRESENT_ERR.store(err.code().0 as u32, Ordering::Relaxed);
+            if debug_log::is_enabled() {
+                debug_log::log_event(
+                    "OVERLAY_ERR",
+                    &format!("draw_failed hr=0x{:08x}", err.code().0 as u32),
+                );
+            }
         }
         true
     }
@@ -465,12 +483,39 @@ impl OverlayRenderer {
         };
         match update_res {
             Ok(()) => {
-                OVERLAY_FRAMES_RENDERED.fetch_add(1, Ordering::Relaxed);
+                let total = OVERLAY_FRAMES_RENDERED.fetch_add(1, Ordering::Relaxed) + 1;
                 OVERLAY_LAST_PRESENT_ERR.store(0, Ordering::Relaxed);
+                if !self.visible && debug_log::is_enabled() {
+                    debug_log::log_event(
+                        "RENDER",
+                        &format!(
+                            "show_burst total_frames={} bbox=({},{},{},{}) wda_excl={}",
+                            total,
+                            bbox.left,
+                            bbox.top,
+                            bbox.right,
+                            bbox.bottom,
+                            self.display_affinity_ok
+                        ),
+                    );
+                }
             }
             Err(err) => {
                 OVERLAY_PRESENT_ERRORS.fetch_add(1, Ordering::Relaxed);
                 OVERLAY_LAST_PRESENT_ERR.store(err.code().0 as u32, Ordering::Relaxed);
+                if debug_log::is_enabled() {
+                    debug_log::log_event(
+                        "OVERLAY_ERR",
+                        &format!(
+                            "UpdateLayeredWindow_failed hr=0x{:08x} bbox=({},{},{},{})",
+                            err.code().0 as u32,
+                            bbox.left,
+                            bbox.top,
+                            bbox.right,
+                            bbox.bottom
+                        ),
+                    );
+                }
             }
         }
 

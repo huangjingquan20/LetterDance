@@ -14,6 +14,7 @@ mod animator;
 mod capture;
 mod caret_locator;
 mod config;
+mod debug_log;
 mod env_check;
 mod input_hook;
 mod overlay;
@@ -25,15 +26,16 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::Receiver;
+use crossbeam_channel::{Receiver, Sender};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, WPARAM,
 };
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -43,8 +45,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
     DispatchMessageW, FindWindowW, GetMessageW, GetWindowThreadProcessId, IsChild,
     IsDialogMessageW, MessageBoxW, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, TranslateMessage, MB_ICONERROR, MB_OK, MSG, MSGFLT_ALLOW,
-    PM_REMOVE, QS_ALLINPUT, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK,
+    PostQuitMessage, RegisterClassExW, TranslateMessage, EVENT_SYSTEM_FOREGROUND, MB_ICONERROR,
+    MB_OK, MSG, MSGFLT_ALLOW, PM_REMOVE, QS_ALLINPUT, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK,
     WM_LBUTTONUP, WM_MBUTTONUP, WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
@@ -52,7 +55,7 @@ use animator::Animator;
 use caret_locator::{CaretLocatorHandle, OverlayCommand};
 use config::{is_autostart_enabled, set_autostart, Config, PerformanceTier};
 use env_check::{open_or_focus_env_check, EnvCheckWindowManager};
-use input_hook::InputHookHandle;
+use input_hook::{InputHookHandle, KeyInputEvent, KeyPayload};
 use overlay::OverlayRenderer;
 use settings_ui::{open_or_focus_settings, SettingsWindowManager};
 use tray::{
@@ -68,6 +71,44 @@ const CONTROL_CLASS_NAME: PCWSTR = w!("LetterDanceControlClass");
 /// Win32 Shell `NIN_KEYSELECT` (`NIN_SELECT | NINF_KEY = WM_USER + 1`)。
 const NIN_KEYSELECT_MSG: u32 = NIN_SELECT + 1;
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+static FOREGROUND_EVENT_TX: OnceLock<Sender<KeyInputEvent>> = OnceLock::new();
+
+struct OwnedWinEventHook(HWINEVENTHOOK);
+
+impl Drop for OwnedWinEventHook {
+    fn drop(&mut self) {
+        if !self.0 .0.is_null() {
+            // SAFETY: 仅销毁主线程注册且仍有效的前台窗口切换事件钩子。
+            unsafe {
+                let _ = UnhookWinEvent(self.0);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn foreground_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    if hwnd.0.is_null() || id_event_thread == 0 {
+        return;
+    }
+    if let Some(tx) = FOREGROUND_EVENT_TX.get() {
+        let _ = tx.try_send(KeyInputEvent {
+            payload: KeyPayload::FocusChanged,
+            fg_hwnd: hwnd.0 as isize,
+            fg_tid: id_event_thread,
+            is_vk_packet: false,
+            is_injected: false,
+            timestamp: Instant::now(),
+        });
+    }
+}
 
 struct AppContext {
     config: Arc<RwLock<Config>>,
@@ -371,6 +412,8 @@ fn main() {
         }
     }
 
+    let _debug_log_path = debug_log::init_from_args();
+
     // 1. 最早阶段启用 Per-Monitor V2 DPI 感知，并在 Win10 1607 等旧系统上自动回退 V1。
     // SAFETY: 进程尚未创建任何窗口前调用 `SetProcessDpiAwarenessContext`。
     unsafe {
@@ -395,6 +438,21 @@ fn main() {
     let (initial_cfg, config_path, _is_first_run) = Config::load_or_create_with_status();
     let initial_enabled = initial_cfg.enabled;
     let initial_exclude_capture = !initial_cfg.allow_screen_capture;
+    if debug_log::is_enabled() {
+        debug_log::log_event(
+            "INIT",
+            &format!(
+                "config_loaded enabled={} dur_ms={} rise={} capture_excl={} fullscreen_pause={} fallback_mouse={} cfg_path={}",
+                initial_cfg.enabled,
+                initial_cfg.duration_ms,
+                initial_cfg.float_distance,
+                initial_exclude_capture,
+                initial_cfg.auto_disable_fullscreen,
+                initial_cfg.fallback_to_mouse,
+                config_path.display()
+            ),
+        );
+    }
     let enabled_flag = Arc::new(AtomicBool::new(initial_enabled));
     let shared_cfg = Arc::new(RwLock::new(initial_cfg));
 
@@ -504,6 +562,20 @@ fn main() {
             return;
         }
     };
+
+    let _ = FOREGROUND_EVENT_TX.set(key_tx.clone());
+    // SAFETY: 主线程运行 `GetMessageW`/`PeekMessageW` 消息循环，注册低开销进程外前景切换监听以便提前预热基线。
+    let _fg_event_hook = OwnedWinEventHook(unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(foreground_win_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    });
 
     let mut hook_handle = match InputHookHandle::start(key_tx, enabled_flag) {
         Ok(h) => h,
