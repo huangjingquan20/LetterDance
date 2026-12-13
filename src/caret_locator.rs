@@ -37,7 +37,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_PaneControlTypeId, UIA_TextPattern2Id, UIA_TextPatternId, UIA_ValuePatternId,
     UIA_WindowControlTypeId,
 };
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -760,16 +760,12 @@ fn refresh_session_baseline(
         (Vec::new(), false)
     };
 
-    let prev_gui_caret = has_gui
-        .then_some(&gui_info)
-        .and_then(try_win32_gui_caret);
-    let prev_caret = locate_caret_rect(
+    let (prev_caret, prev_gui_caret) = locate_caret_rect(
         uia,
         focused_elem.as_ref(),
         fg_hwnd,
         has_gui.then_some(&gui_info),
-    )
-    .or(prev_gui_caret);
+    );
 
     *session = Some(FocusSession {
         hwnd: fg_hwnd.0 as isize,
@@ -1175,7 +1171,7 @@ fn capture_preedit_baseline_for_session(
         s.prev_caret
     } else {
         locate_caret_rect(uia, elem_ref, fg_hwnd, has_gui.then_some(&gui_info))
-            .or_else(|| has_gui.then_some(&gui_info).and_then(try_win32_gui_caret))
+            .0
     };
 
     if let Some(anchor_c) = live_caret {
@@ -1240,16 +1236,12 @@ fn try_build_overlay_command(
         return ProbeOutcome::DoneNoOp;
     }
 
-    let curr_gui_caret = has_gui
-        .then_some(&gui_info)
-        .and_then(try_win32_gui_caret);
-    let primary_caret = locate_caret_rect(
+    let (primary_caret, curr_gui_caret) = locate_caret_rect(
         uia,
         focused_elem.as_ref(),
         fg_hwnd,
         has_gui.then_some(&gui_info),
-    )
-    .or(curr_gui_caret);
+    );
     let session_same_hwnd = session.as_ref().filter(|s| s.hwnd == fg_hwnd.0 as isize);
     let prev_caret_opt = session_same_hwnd.and_then(|s| s.prev_caret);
     let prev_gui_caret_opt = session_same_hwnd.and_then(|s| s.prev_gui_caret);
@@ -2933,24 +2925,24 @@ fn locate_caret_rect(
     focused_elem: Option<&IUIAutomationElement>,
     fg_hwnd: HWND,
     gui_info: Option<&GUITHREADINFO>,
-) -> Option<CaretRect> {
+) -> (Option<CaretRect>, Option<CaretRect>) {
+    let native = gui_info.and_then(win32_screen_caret);
+    // 缩放旧式控件时，辅助功能可能返回未缩放的客户区偏移。
+    if let Some((caret, true)) = native {
+        return (Some(caret), Some(caret));
+    }
+    let gui_caret = native.map(|(caret, _)| caret);
     // 1. 优先 MSAA `OBJID_CARET`（Edge / Chrome / Electron 网页输入框与 Omnibox 极速精确命中）
     if let Some(rect) = try_msaa_objid_caret(fg_hwnd, gui_info) {
-        return Some(rect);
+        return (Some(rect), gui_caret);
     }
     // 2. 次选 UIA TextPattern2::GetCaretRange / TextPattern::GetSelection
     if let Some(elem) = focused_elem {
         if let Some(rect) = try_uia_caret_only(uia, elem) {
-            return Some(rect);
+            return (Some(rect), gui_caret);
         }
     }
-    // 3. Win32 原生 GetGUIThreadInfo
-    if let Some(gi) = gui_info {
-        if let Some(rect) = try_win32_gui_caret(gi) {
-            return Some(rect);
-        }
-    }
-    None
+    (gui_caret, gui_caret)
 }
 
 fn try_msaa_objid_caret(fg_hwnd: HWND, gui_info: Option<&GUITHREADINFO>) -> Option<CaretRect> {
@@ -3077,7 +3069,8 @@ fn query_caret_point_from_range(
     last_valid
 }
 
-fn try_win32_gui_caret(gi: &GUITHREADINFO) -> Option<CaretRect> {
+
+fn win32_screen_caret(gi: &GUITHREADINFO) -> Option<(CaretRect, bool)> {
     let hwnd_caret = gi.hwndCaret;
     if hwnd_caret.0.is_null() {
         return None;
@@ -3087,22 +3080,33 @@ fn try_win32_gui_caret(gi: &GUITHREADINFO) -> Option<CaretRect> {
     if height <= 1.0 || height > 240.0 {
         return None;
     }
-    let mut pt = POINT {
-        x: rc.left,
-        y: rc.top,
-    };
+    let mut pt = POINT::default();
     // SAFETY: 将控件客户区光标坐标转换为物理屏幕坐标。
     if !unsafe { ClientToScreen(hwnd_caret, &mut pt) }.as_bool() {
         return None;
     }
-    if pt.x == 0 && pt.y == 0 {
+    // rcCaret 使用目标窗口的逻辑单位，客户区原点已由本进程转换到物理屏幕坐标。
+    // SAFETY: 仅读取光标所属窗口及其所在显示器的 DPI，查询失败时保持原单位。
+    let window_dpi = unsafe { GetDpiForWindow(hwnd_caret) };
+    let monitor = unsafe { MonitorFromWindow(hwnd_caret, MONITOR_DEFAULTTONEAREST) };
+    let (mut dpi_x, mut dpi_y) = (0, 0);
+    let scale = if window_dpi > 0
+        && unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_ok()
+        && dpi_x > 0
+    {
+        dpi_x as f32 / window_dpi as f32
+    } else {
+        1.0
+    };
+    let caret = CaretRect {
+        x: pt.x as f32 + (rc.left as f32 * scale).round(),
+        y: pt.y as f32 + (rc.top as f32 * scale).round(),
+        line_height: (height * scale).round(),
+    };
+    if caret.x == 0.0 && caret.y == 0.0 {
         return None;
     }
-    Some(CaretRect {
-        x: pt.x as f32,
-        y: pt.y as f32,
-        line_height: height,
-    })
+    Some((caret, scale != 1.0))
 }
 
 #[inline]
