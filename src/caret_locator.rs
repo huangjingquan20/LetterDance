@@ -37,6 +37,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_PaneControlTypeId, UIA_TextPattern2Id, UIA_TextPatternId, UIA_ValuePatternId,
     UIA_WindowControlTypeId,
 };
+use windows::Win32::UI::Controls::EM_GETSEL;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
@@ -44,7 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetClientRect, GetCursorPos, GetGUIThreadInfo, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, IsZoomed, PostMessageW, SendMessageTimeoutW, CHILDID_SELF,
     GUITHREADINFO, GWL_STYLE, OBJID_CARET, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_IME_CONTROL,
-    WS_CAPTION,
+    WM_GETTEXTLENGTH, WS_CAPTION,
 };
 
 use crate::capture::{
@@ -369,6 +370,16 @@ fn locator_thread_loop(
             &mut proc_cache,
         );
 
+        // 全屏状态按窗口缓存，编辑焦点则可能在同一窗口内随时变化。
+        let block_status = match block_status {
+            WindowBlockStatus::BlockedFullscreen { target_proc }
+                if has_focused_editor(first_ev.fg_tid, uia.as_ref()) =>
+            {
+                WindowBlockStatus::Allowed { target_proc }
+            }
+            status => status,
+        };
+
         if first_ev.payload == KeyPayload::FocusChanged {
             match block_status {
                 WindowBlockStatus::Allowed { target_proc } => {
@@ -487,20 +498,18 @@ fn locator_thread_loop(
             continue;
         }
 
-        // 若是首次聚焦该窗口或会话已陈旧，趁目标应用还未重绘完毕前尽早记录初始基线
-        let switched_window = session
-            .as_ref()
-            .map(|s| s.hwnd != first_ev.fg_hwnd)
-            .unwrap_or(false);
+        // 程序清空输入框不会发送退格键。光标回退时同步重建文本基线和动画去重区域。
         let need_seed = match session.as_ref() {
-            Some(s) => s.hwnd != first_ev.fg_hwnd || s.updated_at.elapsed() > Duration::from_secs(30),
+            Some(s) => {
+                s.hwnd != first_ev.fg_hwnd
+                    || s.updated_at.elapsed() > Duration::from_secs(30)
+                    || caret_rewound_before_typing(s, &first_ev)
+            }
             None => true,
         };
         let mut seeded_elem: Option<IUIAutomationElement> = None;
         if need_seed {
-            if switched_window {
-                send_cmd(&cmd_tx, OverlayCommand::CancelAll, wake_hwnd_raw, wake_msg);
-            }
+            send_cmd(&cmd_tx, OverlayCommand::CancelAll, wake_hwnd_raw, wake_msg);
             seeded_elem =
                 refresh_session_baseline(uia.as_ref(), fg_hwnd, first_ev.fg_tid, &mut session);
         }
@@ -729,6 +738,45 @@ fn send_cmd(cmd_tx: &Sender<OverlayCommand>, cmd: OverlayCommand, wake_hwnd_raw:
     }
 }
 
+fn gui_thread_info(tid: u32) -> Option<GUITHREADINFO> {
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: 仅查询事件所属线程的焦点与光标。
+    unsafe { GetGUIThreadInfo(tid, &mut info) }.ok()?;
+    Some(info)
+}
+
+fn caret_rewound_before_typing(session: &FocusSession, event: &KeyInputEvent) -> bool {
+    // 选词上屏时拼音会自然缩短，必须保留组词锚点。
+    if session.composition_anchor_caret.is_some() || !matches!(event.payload, KeyPayload::Char(_)) {
+        return false;
+    }
+    let Some(prev) = session.prev_gui_caret else {
+        return false;
+    };
+    gui_thread_info(event.fg_tid)
+        .as_ref()
+        .and_then(win32_screen_caret)
+        .is_some_and(|(now, _)| is_caret_strictly_before(now, prev))
+}
+
+fn has_focused_editor(tid: u32, uia: Option<&IUIAutomation>) -> bool {
+    if let Some(info) = gui_thread_info(tid) {
+        if !info.hwndFocus.0.is_null()
+            && (is_win32_edit_class(info.hwndFocus)
+                || (info.hwndCaret == info.hwndFocus && info.rcCaret.bottom > info.rcCaret.top))
+        {
+            return true;
+        }
+    }
+    // SAFETY: 在定位线程查询无原生光标的浏览器、Qt 等控件，仅检查类型。
+    uia.and_then(|automation| unsafe { automation.GetFocusedElement() }.ok())
+        .and_then(|elem| unsafe { elem.CurrentControlType() }.ok())
+        == Some(UIA_EditControlTypeId)
+}
+
 fn refresh_session_baseline(
     uia: Option<&IUIAutomation>,
     fg_hwnd: HWND,
@@ -738,13 +786,8 @@ fn refresh_session_baseline(
     let focused_elem = uia
         .as_ref()
         .and_then(|u| unsafe { u.GetFocusedElement() }.ok());
-    let mut gui_info = GUITHREADINFO {
-        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `cbSize` 已正确赋值，`fg_tid` 为前景窗口线程 ID。
-    let has_gui = unsafe { GetGUIThreadInfo(fg_tid, &mut gui_info) }.is_ok();
-    let is_pwd = check_is_password_field(focused_elem.as_ref(), fg_hwnd, has_gui.then_some(&gui_info));
+    let gui_info = gui_thread_info(fg_tid);
+    let is_pwd = check_is_password_field(focused_elem.as_ref(), fg_hwnd, gui_info.as_ref());
 
     let (prev_tail, has_uia_text) = if !is_pwd {
         if let Some(elem) = focused_elem.as_ref() {
@@ -764,7 +807,7 @@ fn refresh_session_baseline(
         uia,
         focused_elem.as_ref(),
         fg_hwnd,
-        has_gui.then_some(&gui_info),
+        gui_info.as_ref(),
     );
 
     *session = Some(FocusSession {
@@ -1016,6 +1059,52 @@ fn is_cjk_keyboard_layout(fg_tid: u32) -> bool {
     matches!(primary_lang, 0x04 | 0x11 | 0x12)
 }
 
+fn retry_native_preedit(
+    before: &RawBgraImage,
+    after: &RawBgraImage,
+    grab: ScreenRect,
+    mut entry: ScreenRect,
+    anchor: CaretRect,
+    previous_right: Option<i32>,
+    enable_bg_mask: bool,
+) -> Option<crate::capture::CapturedCell> {
+    // 去掉行带上下边缘，只保留末尾四个行高宽度的区域。
+    entry.left = previous_right
+        .map(|x| (x - grab.left - 1).max(entry.left))
+        .unwrap_or(entry.left + 1);
+    entry.top += 5;
+    entry.bottom -= 5;
+    entry.right = entry.right.min(entry.left + (anchor.line_height * 4.0) as i32);
+    if entry.left >= entry.right || entry.top >= entry.bottom {
+        return None;
+    }
+    if previous_right.is_some() {
+        return diff_preedit_strip_from_buffers(
+            before, after, grab, entry, entry.left, anchor.line_height, enable_bg_mask,
+        );
+    }
+
+    // 首次截屏可能已包含首字母，使用同帧触发空框单字检测。
+    diff_preedit_2d_entry_from_buffers(
+        after, after, grab, entry, anchor.line_height, true, enable_bg_mask,
+    )
+    .map(|m| m.cell)
+    .filter(|cell| (cell.screen_rect.left as f32 - anchor.x).abs() <= 6.0)
+}
+
+fn native_edit_at_end(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() || !is_win32_edit_class(hwnd) {
+        return false;
+    }
+    let Some(len) = query_window_message(hwnd, WM_GETTEXTLENGTH, WPARAM(0)) else {
+        return false;
+    };
+    // EM_GETSEL 将选区两端打包到 16 位字段，过长时返回 -1。
+    len < u16::MAX as usize
+        && query_window_message(hwnd, EM_GETSEL, WPARAM(0)) == Some((len << 16) | len)
+}
+
+#[inline]
 fn compute_preedit_strip_rects(anchor_c: CaretRect) -> (ScreenRect, ScreenRect) {
     let inner_left_abs = (anchor_c.x.floor() as i32) - 1;
     let inner_top_abs = (anchor_c.y - 2.0).floor() as i32;
@@ -1709,7 +1798,7 @@ fn try_build_overlay_command(
                         let search_left_rel = existing_preedit_right
                             .map(|r| (r - grab_rect.left - 1).max(inner_rel.left))
                             .unwrap_or(inner_rel.left);
-                        if let Some(cell) = diff_preedit_strip_from_buffers(
+                        let mut cell = diff_preedit_strip_from_buffers(
                             before_img,
                             &after_img,
                             *grab_rect,
@@ -1717,7 +1806,27 @@ fn try_build_overlay_command(
                             search_left_rel,
                             anchor_c.line_height,
                             cfg.enable_bg_mask,
-                        ) {
+                        );
+                        // 候选窗刷新会改变整条截图边缘。重试时只比较拼音末端附近的行内像素。
+                        if cell.is_none()
+                            && attempt >= 1
+                            && ime_mode == ImeMode::CjkNative
+                            && fallback_chars.len() == 1
+                            && uia_text_unchanged_pending
+                            && has_gui
+                            && native_edit_at_end(gui_info.hwndFocus)
+                        {
+                            cell = retry_native_preedit(
+                                before_img,
+                                &after_img,
+                                *grab_rect,
+                                *inner_rel,
+                                *anchor_c,
+                                existing_preedit_right,
+                                cfg.enable_bg_mask,
+                            );
+                        }
+                        if let Some(cell) = cell {
                             if cell.screen_rect.right > anchor_c.x.floor() as i32 {
                                 let dpi = query_dpi_scale_at_point(
                                     cell.screen_rect.left,
@@ -3538,13 +3647,13 @@ pub(crate) fn classify_ime_mode(
     ImeMode::CjkUnknown
 }
 
-fn send_ime_control_query(ime_hwnd: HWND, wparam: WPARAM) -> Option<usize> {
+fn query_window_message(hwnd: HWND, message: u32, wparam: WPARAM) -> Option<usize> {
     let mut result: usize = 0;
-    // SAFETY: 带 15ms 超时发送 `WM_IME_CONTROL`，防止卡顿窗口阻塞定位线程。
+    // SAFETY: 只发送无指针的查询消息，限制等待时间以免阻塞定位线程。
     let sent = unsafe {
         SendMessageTimeoutW(
-            ime_hwnd,
-            WM_IME_CONTROL,
+            hwnd,
+            message,
             wparam,
             LPARAM(0),
             SMTO_ABORTIFHUNG | SMTO_BLOCK,
@@ -3591,8 +3700,8 @@ fn detect_ime_mode(fg_hwnd: HWND, fg_tid: u32, gui_info: Option<&GUITHREADINFO>)
         return ImeMode::CjkUnknown;
     }
 
-    let open_status = send_ime_control_query(ime_hwnd, IMC_GETOPENSTATUS_WPARAM);
-    let conv_mode = send_ime_control_query(ime_hwnd, IMC_GETCONVERSIONMODE_WPARAM);
+    let open_status = query_window_message(ime_hwnd, WM_IME_CONTROL, IMC_GETOPENSTATUS_WPARAM);
+    let conv_mode = query_window_message(ime_hwnd, WM_IME_CONTROL, IMC_GETCONVERSIONMODE_WPARAM);
     classify_ime_mode(primary_lang, open_status, conv_mode)
 }
 
