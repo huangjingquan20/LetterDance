@@ -46,18 +46,6 @@ impl PerformanceTier {
     }
 }
 
-/// 密码框隐私保护模式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PasswordMaskMode {
-    /// 捕获软件自身渲染的密文圆点 `●` 上浮（不读取任何明文字符）。
-    Bullet,
-    /// 兼容旧配置保留枚举，等同于密码框静默禁用。
-    PulseOnly,
-    /// 在密码框内完全禁用一切动效。
-    Disable,
-}
-
 fn default_legacy_version() -> u32 {
     1
 }
@@ -95,12 +83,8 @@ pub struct Config {
     pub primary_color: String,
     /// 总体最大不透明度（`0.1 ~ 1.0`，默认 `1.0` 保证与原字 1:1 衔接）。
     pub opacity: f32,
-    /// 密码框隐私脱敏策略。
-    pub password_mask_mode: PasswordMaskMode,
     /// 中文输入法组词阶段是否也触发拼音字母动效（默认 `true`，与英文输入动效一致）。
     pub ime_show_pinyin: bool,
-    /// 无法获取 UIA/Win32 光标坐标时，是否回退到鼠标指针位置（默认 `false`）。
-    pub fallback_to_mouse: bool,
     /// 检测到全屏窗口（如全屏游戏/视频）时是否自动暂停特效。
     pub auto_disable_fullscreen: bool,
     /// 黑名单进程文件名（小写/大小写不敏感，如 `1password.exe`、`cs2.exe`）。
@@ -124,9 +108,7 @@ impl Default for Config {
             font_size: 18.0,
             primary_color: "#3B82F6".to_string(),
             opacity: 1.0,
-            password_mask_mode: PasswordMaskMode::Bullet,
             ime_show_pinyin: true,
-            fallback_to_mouse: false,
             auto_disable_fullscreen: true,
             blacklist_processes: vec![
                 "1password.exe".to_string(),
@@ -263,7 +245,7 @@ impl Config {
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
         let header = "# LetterDance 配置文件（纯本地运行，修改后可通过托盘菜单「重新加载配置」立即生效）\n\
                       # performance_tier 可选: \"high\" | \"balanced\" | \"eco\"\n\
-                      # password_mask_mode 可选: \"bullet\" | \"disable\"\n\n";
+                      # 未检测到有效光标时不播放动画。\n\n";
         fs::write(path, format!("{header}{body}"))
     }
 
@@ -341,6 +323,17 @@ pub fn set_autostart(enable: bool) -> windows::core::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_settings_cannot_enable_mouse_or_password_animations() {
+        let config: Config = toml::from_str(r#"fallback_to_mouse = true
+password_mask_mode = "bullet"
+duration_ms = 260"#).unwrap();
+        assert_eq!(config.duration_ms, 260);
+        let saved = toml::to_string(&config).unwrap();
+        assert!(!saved.contains("fallback_to_mouse"));
+        assert!(!saved.contains("password_mask_mode"));
+    }
 
     #[test]
     fn default_config_roundtrip_and_v3_migration() {

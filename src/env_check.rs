@@ -114,7 +114,6 @@ pub enum FixAction {
     EnableEffects,
     ApplyVisiblePreset,
     DisableFullscreenAutoPause,
-    EnableMouseFallback,
     ToggleScreenCaptureVisibility,
     RelaunchAsAdmin,
     OpenWindowsUpdate,
@@ -130,7 +129,6 @@ impl FixAction {
             FixAction::EnableEffects => "一键启用打字动效",
             FixAction::ApplyVisiblePreset => "恢复清晰可见默认参数",
             FixAction::DisableFullscreenAutoPause => "一键关闭全屏误判静默",
-            FixAction::EnableMouseFallback => "一键开启特殊软件鼠标兜底",
             FixAction::ToggleScreenCaptureVisibility => "允许远程/录屏画面显示动效",
             FixAction::RelaunchAsAdmin => "以管理员身份重启",
             FixAction::OpenWindowsUpdate => "打开 Windows 更新",
@@ -160,7 +158,6 @@ pub struct EnvSnapshot {
     pub opacity: f32,
     pub auto_disable_fullscreen: bool,
     pub allow_screen_capture: bool,
-    pub fallback_to_mouse: bool,
     pub performance_tier_name: String,
     pub physical_key_count: u64,
     pub injected_key_count: u64,
@@ -394,13 +391,12 @@ fn eval_vc_redist(snap: &EnvSnapshot) -> CheckItem {
 
 fn eval_config_state(snap: &EnvSnapshot) -> CheckItem {
     let config_info = format!(
-        "配置文件：{}\n当前参数：enabled={}, 时长={}ms, 上浮={:.1}px, 不透明度={:.2}, 光标盲打兜底={}, 远程可见={}, 档位={}",
+        "配置文件：{}\n当前参数：enabled={}, 时长={}ms, 上浮={:.1}px, 不透明度={:.2}, 远程可见={}, 档位={}",
         snap.config_path,
         snap.config_enabled,
         snap.duration_ms,
         snap.float_distance,
         snap.opacity,
-        snap.fallback_to_mouse,
         snap.allow_screen_capture,
         snap.performance_tier_name
     );
@@ -522,7 +518,7 @@ fn eval_keyboard_hook(snap: &EnvSnapshot) -> CheckItem {
                 action: Some(FixAction::DisableFullscreenAutoPause),
                 manual_steps: "1. 点击下方「一键关闭全屏误判静默」。\n2. 随后切回目标软件或打开试打体验窗敲字测试。".to_string(),
             }
-        } else if p.locate_no_caret > 0 && !snap.fallback_to_mouse {
+        } else if p.locate_no_caret > 0 {
             CheckItem {
                 id: "keyboard_hook",
                 name: "按键捕获与动效实测流水线",
@@ -532,10 +528,10 @@ fn eval_keyboard_hook(snap: &EnvSnapshot) -> CheckItem {
                     last_proc
                 ),
                 detail: format!(
-                    "{pipeline_trace}\n\n键盘信号已成功收到，但该目标软件未实现 Windows 标准文本光标/无障碍接口（如部分 Canvas 自绘网页或游戏/特殊客户端），程序无法得知文字落在屏幕哪个位置。"
+                    "{pipeline_trace}\n\n键盘信号已成功收到，但未获取到可靠的活动插入点（如部分 Canvas 自绘网页或游戏/特殊客户端），程序无法得知文字落在屏幕哪个位置。"
                 ),
-                action: Some(FixAction::EnableMouseFallback),
-                manual_steps: "1. 先打开自带记事本或「试打体验窗」验证基础动效是否正常。\n2. 若确需在这类特殊软件中使用，可点击下方「一键开启特殊软件鼠标兜底」，随后把鼠标放在输入框旁打字即可随鼠标位置触发动效。".to_string(),
+                action: None,
+                manual_steps: "请聚焦普通文本框后试打。无法确认插入点时程序会保持静默。".to_string(),
             }
         } else if p.blocked_blacklist > 0 {
             CheckItem {
@@ -681,7 +677,7 @@ fn eval_graphics_uia(snap: &EnvSnapshot) -> CheckItem {
             summary: "屏幕采集、UIA 光标引擎与 Direct2D 全部就绪".to_string(),
             detail: format!("{status_line}\n\n透明分层渲染与字体原样提取通道全部正常，无需独立显卡。"),
             action: None,
-            manual_steps: "特殊软件提示：\n1. 若遇到不提供光标坐标的游戏/Canvas 网页/老控制台，可在 config.toml 设置 fallback_to_mouse = true。\n2. 搜狗/微信/QQ 第三方悬浮选词框会在确认汉字上屏瞬间在输入框同步上浮；微软拼音支持全程逐字上浮。".to_string(),
+                manual_steps: "请聚焦普通文本框后试打。无法确认插入点时程序会保持静默。".to_string(),
         }
     } else if !snap.screen_dc_ok {
         CheckItem {
@@ -710,7 +706,7 @@ fn eval_graphics_uia(snap: &EnvSnapshot) -> CheckItem {
                 "{status_line}\n\n若 UIA 无障碍引擎不可用，程序会降级到传统 Win32 光标探测，部分现代浏览器/编辑器可能无法准确找到打字位置。"
             ),
             action,
-            manual_steps: "1. 若 UIA 无障碍引擎显示“不可用”：请在管理员终端运行 sfc /scannow 修复受损 Windows 系统组件。\n2. 也可在特定无光标软件中开启“特殊软件鼠标兜底”。".to_string(),
+                manual_steps: "请聚焦普通文本框后试打。无法确认插入点时程序会保持静默。".to_string(),
         }
     }
 }
@@ -905,14 +901,13 @@ pub fn format_full_report(report: &EnvReport, snap: &EnvSnapshot) -> String {
         }
     ));
     out.push_str(&format!(
-        "运行参数：enabled={}, duration_ms={}, float_distance={:.1}, opacity={:.2}, auto_disable_fullscreen={}, allow_screen_capture={}, fallback_to_mouse={}, tier={}\n",
+        "运行参数：enabled={}, duration_ms={}, float_distance={:.1}, opacity={:.2}, auto_disable_fullscreen={}, allow_screen_capture={}, tier={}\n",
         snap.config_enabled,
         snap.duration_ms,
         snap.float_distance,
         snap.opacity,
         snap.auto_disable_fullscreen,
         snap.allow_screen_capture,
-        snap.fallback_to_mouse,
         snap.performance_tier_name
     ));
     out.push_str(&format!(
@@ -1050,7 +1045,6 @@ pub fn collect_live_snapshot(
         opacity: cfg.opacity,
         auto_disable_fullscreen: cfg.auto_disable_fullscreen,
         allow_screen_capture: cfg.allow_screen_capture,
-        fallback_to_mouse: cfg.fallback_to_mouse,
         performance_tier_name,
         physical_key_count: physical_key_event_count(),
         injected_key_count: injected_key_event_count(),
@@ -1514,19 +1508,6 @@ fn apply_in_memory_and_persist_config_fix(
                     .map_err(|e| format!("已在内存中关闭全屏静默（写入配置失败: {e}）")),
             )
         }
-        FixAction::EnableMouseFallback => {
-            let save_res = if let Ok(mut guard) = config.write() {
-                guard.fallback_to_mouse = true;
-                guard.save_to(config_path).map_err(|e| e.to_string())
-            } else {
-                return Some(Err("配置锁异常".to_string()));
-            };
-            Some(
-                save_res
-                    .map(|()| "已开启特殊软件鼠标位置兜底！将鼠标停在输入框附近打字即可触发动效。")
-                    .map_err(|e| format!("已在内存中开启鼠标兜底（写入配置失败: {e}）")),
-            )
-        }
         FixAction::ToggleScreenCaptureVisibility => {
             let save_res = if let Ok(mut guard) = config.write() {
                 guard.allow_screen_capture = true;
@@ -1643,7 +1624,6 @@ fn execute_fix_action(
         FixAction::EnableEffects
         | FixAction::ApplyVisiblePreset
         | FixAction::DisableFullscreenAutoPause
-        | FixAction::EnableMouseFallback
         | FixAction::ToggleScreenCaptureVisibility => unreachable!(),
         FixAction::RelaunchAsAdmin => {
             let Ok(exe) = std::env::current_exe() else {
@@ -2622,7 +2602,6 @@ mod tests {
             opacity: 1.0,
             auto_disable_fullscreen: true,
             allow_screen_capture: false,
-            fallback_to_mouse: false,
             performance_tier_name: "Balanced (60 FPS)".to_string(),
             physical_key_count: 12,
             injected_key_count: 0,
@@ -2704,7 +2683,6 @@ mod tests {
 
     #[test]
     fn evaluate_pipeline_flags_keys_with_zero_batches_or_remote_tools_honestly() {
-        // 场景 A：有物理按键但全部无标准光标（0 触发）-> 必须诚实告警并提供小鼠标兜底按钮
         let mut snap = healthy_snapshot();
         snap.physical_key_count = 15;
         snap.pipeline = PipelineSnapshot {
@@ -2722,7 +2700,7 @@ mod tests {
         let report = evaluate_environment(&snap);
         let pipe = report.items.iter().find(|i| i.id == "keyboard_hook").unwrap();
         assert_eq!(pipe.status, CheckStatus::Warn);
-        assert_eq!(pipe.action, Some(FixAction::EnableMouseFallback));
+        assert!(pipe.action.is_none());
 
         // 场景 A-2：仅按了 Esc / Shift / 设置控件按键导致 physical_key_count > 0 但 events_received == 0
         // 绝不应误导用户点“以管理员身份重启”，而应直接引导去试打体验窗测试。

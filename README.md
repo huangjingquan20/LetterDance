@@ -17,7 +17,7 @@
 ### What does it do?
 
 - **System-Wide Native Typing Animation**: Captures and animates each newly typed character using the target app's own font, size, color, and theme, blending seamlessly with zero visual clutter.
-- **Smooth English & Chinese Input Experience**: Animates English letters and Pinyin keystrokes character-by-character as you type, and rises an entire Chinese phrase smoothly together when committed.
+- **Smooth English & Chinese Input Experience**: Animations require a verified insertion point. Inline composition can animate as you type. For a separate candidate window, animation waits for text to appear in the editor. Password fields are skipped.
 - **Customizable Feel via System Tray**: Lives quietly in the Windows system tray, letting you adjust animation duration, float distance, horizontal jitter, and rotation jitter in real time, or pause/resume anytime.
 - **Privacy-First & Zero Idle Overhead**: Runs 100% locally with no network access and no keystroke logging, protects password fields automatically, and stays at ~0% CPU when you are not typing.
 
@@ -45,7 +45,7 @@
 
 No environment setup is required to use LetterDance. If animations do not appear inside a specific third-party app on your PC, right-click the tray icon -> **运行状态与故障诊断…** (`Status & Diagnostics`):
 - Shows real, verified pipeline counters: physical keys hooked -> locator events (vs. fullscreen/blacklist/no-caret blocks) -> animation batches -> Direct2D frames rendered.
-- One-click toggles for **remote desktop / screen-recording visibility** (`ToDesk` / `Sunlogin` / `RDP`), **mouse fallback for custom Canvas apps**, **fullscreen false-positive bypass**, and **Windows SmartScreen unblock**.
+- One-click toggles for **remote desktop / screen-recording visibility** (`ToDesk` / `Sunlogin` / `RDP`), **fullscreen false-positive bypass**, and **Windows SmartScreen unblock**.
 
 ### Troubleshooting (Special Cases)
 
@@ -93,7 +93,7 @@ Licensed under the [MIT License](LICENSE).
 ### 有什么作用？
 
 - **全系统原生文字上浮质感**：实时贴合目标软件自身的字体、字号、颜色与主题背景，让打字过程更具呼吸感与反馈感，不遮挡、不串行、无重影。
-- **兼顾英文与中文输入法体验**：英文与中文拼音输入阶段逐字轻浮，确认中文词句上屏时整词同步轻轻浮起一次，输入过程流畅自然。
+- **兼顾英文与中文输入法体验**：确认插入点后才播放动画。支持行内组词时逐字上浮。独立候选窗中的文字不触发动画，选词上屏后再定位新文字。密码框始终静默。
 - **托盘常驻与即时手感微调**：常驻 Windows 系统托盘，支持随时开关动效，并可实时微调动画时长、上浮距离、水平微抖幅度与旋转角度，找到最顺手的打字节奏。
 - **纯本地隐私安全与极低占用**：完全离线运行，不联网、不记录任何输入内容，自动保护密码输入框，未打字时近乎 0% CPU 占用。
 
@@ -121,7 +121,7 @@ Licensed under the [MIT License](LICENSE).
 
 正常安装后即可直接使用，不需要安装任何运行库或脚本。若仅在个别第三方软件里没看到动效，可右键托盘图标 -> **运行状态与故障诊断…**：
 - 实时统计并核实 **物理按键捕获 -> 定位拦截判断 -> 光标坐标提取 -> 动画批次触发 -> Direct2D 桌面渲染** 5 阶段真实计数，不再“报喜不报忧”。
-- 支持一键开启**远程协助/录屏可见**（适配 ToDesk / 向日葵 / RDP 远程画面）、**无光标自绘软件鼠标兜底**、**解除全屏误判**与**解除下载安全锁定**。
+- 支持一键开启**远程协助/录屏可见**（适配 ToDesk / 向日葵 / RDP 远程画面）、**解除全屏误判**与**解除下载安全锁定**。
 
 （正常用户只需直接双击 `letter_dance.exe` 并使用内置图形化诊断窗口，无需任何命令行脚本。）
 

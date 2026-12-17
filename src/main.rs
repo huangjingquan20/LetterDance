@@ -446,13 +446,12 @@ fn main() {
         debug_log::log_event(
             "INIT",
             &format!(
-                "config_loaded enabled={} dur_ms={} rise={} capture_excl={} fullscreen_pause={} fallback_mouse={} cfg_path={}",
+                "config_loaded enabled={} dur_ms={} rise={} capture_excl={} fullscreen_pause={} cfg_path={}",
                 initial_cfg.enabled,
                 initial_cfg.duration_ms,
                 initial_cfg.float_distance,
                 initial_exclude_capture,
                 initial_cfg.auto_disable_fullscreen,
-                initial_cfg.fallback_to_mouse,
                 config_path.display()
             ),
         );

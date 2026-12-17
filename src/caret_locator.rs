@@ -6,9 +6,23 @@
 //! 3. 收到可见输入或空格/回车后，合并短时连击并等待 12~26ms 让目标应用完成字形绘制：
 //!    - **策略 A（UIA 文本 Diff）**：对非密码框读取光标前最多 40 字符并做滑动窗口 Diff，
 //!      逐字定位精确矩形并提取原生屏幕字形与背景色，支持中文整词上屏 `26ms` 错峰。
-//!    - **策略 B（光标位移区间 + 垂直投影切分）**：用于密码框（绝不调 `GetText()`，直接捕获软件自身密文圆点）
-//!      以及无完整 UIA TextPattern 的应用（如微信/QQ/传统 Edit）。
+//!    - **策略 B**：验证光标位移，再切分输入行内的新增字形。
 //!    - **兜底**：若抓屏不可用但明确知道单字符与光标位置，则回退为干净 DirectWrite 上浮。
+
+mod commit;
+use commit::*;
+mod focus;
+mod ime;
+mod msaa;
+mod uia;
+mod visual;
+mod win32;
+use focus::*;
+use ime::*;
+use msaa::*;
+use uia::*;
+use visual::*;
+use win32::*;
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
@@ -32,17 +46,17 @@ use windows::Win32::UI::Accessibility::{
     AccessibleObjectFromWindow, CUIAutomation, IAccessible, IUIAutomation, IUIAutomationElement,
     IUIAutomationTextPattern, IUIAutomationTextPattern2, IUIAutomationTextRange,
     IUIAutomationValuePattern, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
-    TextUnit_Character, UIA_ComboBoxControlTypeId, UIA_CustomControlTypeId,
-    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_GroupControlTypeId,
-    UIA_PaneControlTypeId, UIA_TextPattern2Id, UIA_TextPatternId, UIA_ValuePatternId,
-    UIA_WindowControlTypeId,
+    TextUnit_Character,
+    UIA_EditControlTypeId,
+    UIA_TextPattern2Id, UIA_TextPatternId, UIA_ValuePatternId,
+
 };
 use windows::Win32::UI::Controls::EM_GETSEL;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongW, GetWindowRect,
+    GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, IsZoomed, PostMessageW, SendMessageTimeoutW, CHILDID_SELF,
     GUITHREADINFO, GWL_STYLE, OBJID_CARET, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_IME_CONTROL,
     WM_GETTEXTLENGTH, WS_CAPTION,
@@ -54,7 +68,7 @@ use crate::capture::{
     RawBgraImage, ScreenRect,
 };
 use crate::config::{
-    Config, PasswordMaskMode, MAX_CONCURRENT_GLYPHS, MAX_IME_COMMIT_GLYPHS,
+    Config, MAX_CONCURRENT_GLYPHS, MAX_IME_COMMIT_GLYPHS,
 };
 use crate::debug_log;
 use crate::input_hook::{translate_miss_count, KeyInputEvent, KeyPayload};
@@ -214,8 +228,7 @@ struct FocusSession {
     composition_anchor_caret: Option<CaretRect>,
     preedit_visual_right: Option<i32>,
     last_preedit_strip: Option<(ScreenRect, RawBgraImage)>,
-    /// 当目标软件不提供标准光标坐标时，追踪当前焦点控件内的结构化估算插入点 `(控件边界, 光标)`。
-    estimated_box_caret: Option<(ScreenRect, CaretRect)>,
+
     updated_at: Instant,
 }
 
@@ -315,6 +328,7 @@ fn locator_thread_loop(
     let mut proc_cache: Option<ProcessCheckCache> = None;
     let mut session: Option<FocusSession> = None;
     let mut pending: Option<KeyInputEvent> = None;
+    let mut owner: Option<FocusOwner> = None;
     let mut prev_translate_miss = translate_miss_count();
 
     while let Some(first_ev) = pending.take().or_else(|| key_rx.recv().ok()) {
@@ -362,6 +376,16 @@ fn locator_thread_loop(
             continue;
         }
 
+        // 撤销不生成字形，不能依赖前台窗口或定位接口仍可用。
+        if first_ev.payload == KeyPayload::Cancel {
+            send_cmd(&cmd_tx, OverlayCommand::CancelAll, wake_hwnd_raw, wake_msg);
+            session = None;
+        }
+        if unsafe { GetForegroundWindow() } != fg_hwnd {
+            session = None;
+            owner = None;
+            continue;
+        }
         let block_status = inspect_window_block(
             fg_hwnd,
             first_ev.fg_tid,
@@ -383,29 +407,37 @@ fn locator_thread_loop(
         if first_ev.payload == KeyPayload::FocusChanged {
             match block_status {
                 WindowBlockStatus::Allowed { target_proc } => {
-                    let should_seed = session
-                        .as_ref()
-                        .map(|s| s.hwnd != first_ev.fg_hwnd)
-                        .unwrap_or(true);
-                    if should_seed {
-                        // 前台窗口通知可能早于 UIA 焦点切换。按键先到则立即处理，不能吞掉首键。
-                        if matches!(target_proc.as_deref(), Some("weixin.exe" | "notepad.exe")) {
-                            session = None;
-                            if let Ok(next) = key_rx.recv_timeout(Duration::from_millis(65)) {
-                                pending = Some(next);
-                                continue;
-                            }
-                            // SAFETY: 只读检查聚焦窗口是否仍然有效。
-                            if unsafe { GetForegroundWindow() } != fg_hwnd {
-                                continue;
-                            }
+                    {
+                        // 等待 UIA 焦点同步。收到新事件就立即处理，不阻塞按键。
+                        session = None;
+                        if let Ok(next) = key_rx.recv_timeout(Duration::from_millis(35)) {
+                            pending = Some(next);
+                            continue;
                         }
+                        owner = FocusOwner::read(uia.as_ref(), fg_hwnd, first_ev.fg_tid);
+                        if owner.is_none() { continue; }
                         let _ = refresh_session_baseline(
                             uia.as_ref(),
                             fg_hwnd,
                             first_ev.fg_tid,
                             &mut session,
                         );
+                        // 光标闪灭时短暂等待真实竖线。空白截图本身不能作为坐标。
+                        for _ in 0..6 {
+                            if !session.as_ref().is_some_and(|s| s.prev_caret.is_none() && s.prev_tail.is_empty() && s.has_uia_text) {
+                                break;
+                            }
+                            if let Ok(next) = key_rx.recv_timeout(Duration::from_millis(95)) {
+                                pending = Some(next);
+                                break;
+                            }
+                            if !owner.as_ref().is_some_and(|o| o.current(uia.as_ref())) {
+                                session = None;
+                            }
+                            owner = FocusOwner::read(uia.as_ref(), fg_hwnd, first_ev.fg_tid);
+                            if owner.is_none() { session = None; break; }
+                            refresh_session_baseline(uia.as_ref(), fg_hwnd, first_ev.fg_tid, &mut session);
+                        }
                         if debug_log::is_enabled() {
                             debug_log::log_event(
                                 "FOCUS",
@@ -502,9 +534,13 @@ fn locator_thread_loop(
             }
         };
 
+        if !owner.as_ref().is_some_and(|o| o.hwnd == fg_hwnd && o.current(uia.as_ref())) {
+            session = None;
+            owner = FocusOwner::read(uia.as_ref(), fg_hwnd, first_ev.fg_tid);
+        }
+        let Some(active_owner) = owner.as_ref() else { continue };
         // 收到 Cancel（退格、删除、导航键、快捷键）：立即撤销所有活跃遮罩并重置基线
         if first_ev.payload == KeyPayload::Cancel {
-            send_cmd(&cmd_tx, OverlayCommand::CancelAll, wake_hwnd_raw, wake_msg);
             thread::sleep(Duration::from_millis(14));
             refresh_session_baseline(uia.as_ref(), fg_hwnd, first_ev.fg_tid, &mut session);
             continue;
@@ -526,13 +562,11 @@ fn locator_thread_loop(
                 refresh_session_baseline(uia.as_ref(), fg_hwnd, first_ev.fg_tid, &mut session);
         }
 
-        // 若正处于 CJK 键盘布局且开启了拼音动效，在目标应用绘字之前先拍下预编辑基准区域：
-        // - 已有光标时拍 1D 行带（LineStrip）；
-        // - 微信 Qt 6 空对话框尚无光标坐标时拍左上 2D 入口区（EmptyBoxEntry），首字识别后自动反推光标锚点。
+        // 只有已验证的插入点才能作为预编辑采样起点。
         let pre_key_strip = if cfg.ime_show_pinyin
             && !first_ev.is_vk_packet
             && matches!(first_ev.payload, KeyPayload::Char(ch) if is_pinyin_char(ch))
-            && is_cjk_keyboard_layout(first_ev.fg_tid)
+
         {
             capture_preedit_baseline_for_session(
                 uia.as_ref(),
@@ -596,6 +630,14 @@ fn locator_thread_loop(
                 target_proc.as_deref(),
             ) {
                 ProbeOutcome::Emit(cmd) => {
+                    let focus_ok = active_owner.current(uia.as_ref());
+                    if !focus_ok || !active_owner.contains_batch(&cmd, pre_key_strip.is_some()) {
+                        if debug_log::is_enabled() {
+                            debug_log::log_event("NOOP", if focus_ok { "reason=outside_editor" } else { "reason=focus_changed" });
+                        }
+                        session = None;
+                        break;
+                    }
                     LOCATOR_BATCHES_EMITTED.fetch_add(1, Ordering::Relaxed);
                     record_activity(target_proc.clone(), "已成功触发打字动效");
                     if debug_log::is_enabled() {
@@ -815,6 +857,7 @@ fn refresh_session_baseline(
         (Vec::new(), false)
     };
 
+    if is_pwd { *session = None; return None; }
     let (mut prev_caret, prev_gui_caret) = locate_caret_rect(
         uia,
         focused_elem.as_ref(),
@@ -824,7 +867,13 @@ fn refresh_session_baseline(
 
     let mut empty_frame = None;
     if !is_pwd && has_uia_text && prev_tail.is_empty() && prev_caret.is_none() {
-        if let Some((rect, img, caret)) = focused_elem.as_ref().and_then(chat_entry_frame) {
+        if let Some((rect, img, caret)) = focused_elem.as_ref().and_then(|elem| {
+            let previous = session.as_ref().filter(|s| s.hwnd == fg_hwnd.0 as isize
+                && s.prev_caret.is_none() && s.composition_anchor_caret.is_none()
+                && s.updated_at.elapsed() < Duration::from_millis(700))
+                .and_then(|s| s.last_preedit_strip.as_ref());
+            entry_frame(fg_hwnd, elem, previous)
+        }) {
             prev_caret = caret;
             empty_frame = Some((rect, img));
         }
@@ -838,7 +887,6 @@ fn refresh_session_baseline(
         composition_anchor_caret: None,
         preedit_visual_right: None,
         last_preedit_strip: empty_frame,
-        estimated_box_caret: None,
         updated_at: Instant::now(),
     });
     if debug_log::is_enabled() {
@@ -1008,45 +1056,11 @@ pub(crate) fn is_line_changed(prev: CaretRect, curr: CaretRect) -> bool {
     (curr.y - prev.y).abs() > prev.line_height.max(curr.line_height) * 0.42
 }
 
-#[allow(dead_code)]
-pub(crate) fn should_allow_strategy_c(
-    is_final_attempt: bool,
-    is_char_payload: bool,
-    uia_text_unchanged: bool,
-    prev_caret: Option<CaretRect>,
-    curr_caret: Option<CaretRect>,
-    fallback_to_mouse: bool,
+fn should_allow_strategy_c(
+    final_attempt: bool, is_char: bool, unchanged: bool,
+    prev: Option<CaretRect>, current: Option<CaretRect>,
 ) -> bool {
-    should_allow_strategy_c_or_structural(
-        is_final_attempt,
-        is_char_payload,
-        uia_text_unchanged,
-        prev_caret,
-        curr_caret,
-        false,
-        fallback_to_mouse,
-    )
-}
-
-pub(crate) fn should_allow_strategy_c_or_structural(
-    is_final_attempt: bool,
-    is_char_payload: bool,
-    uia_text_unchanged: bool,
-    prev_caret: Option<CaretRect>,
-    curr_caret: Option<CaretRect>,
-    has_structural_fallback: bool,
-    fallback_to_mouse: bool,
-) -> bool {
-    if !is_final_attempt || !is_char_payload || uia_text_unchanged {
-        return false;
-    }
-
-    match (prev_caret, curr_caret) {
-        // 已有同窗口前置光标且同行未前进时，绝不触发策略 C 兜底
-        (Some(_), Some(_)) => false,
-        (None, Some(_)) => true,
-        (_, None) => has_structural_fallback || fallback_to_mouse,
-    }
+    final_attempt && is_char && !unchanged && prev.is_none() && current.is_some()
 }
 
 /// 判断是否应当尝试「冻结光标行内预编辑像素 Diff」（策略 B-Preedit）：
@@ -1071,13 +1085,6 @@ pub(crate) fn should_try_preedit_pixel_diff(
 }
 
 #[inline]
-fn is_cjk_keyboard_layout(fg_tid: u32) -> bool {
-    // SAFETY: 读取前景线程当前活动键盘布局句柄 `HKL`，无阻塞无副作用。
-    let hkl = unsafe { GetKeyboardLayout(fg_tid) };
-    let primary_lang = (hkl.0 as usize) & 0x03FF;
-    matches!(primary_lang, 0x04 | 0x11 | 0x12)
-}
-
 fn retry_native_preedit(
     before: &RawBgraImage,
     after: &RawBgraImage,
@@ -1107,7 +1114,6 @@ fn retry_native_preedit(
     diff_preedit_2d_entry_from_buffers(
         after, after, grab, entry, anchor.line_height, true, enable_bg_mask,
     )
-    .map(|m| m.cell)
     .filter(|cell| (cell.screen_rect.left as f32 - anchor.x).abs() <= 6.0)
 }
 
@@ -1155,102 +1161,7 @@ enum PreeditBaseline {
         inner_rel: ScreenRect,
         before_img: RawBgraImage,
     },
-    /// 空输入框冷启动尚无光标坐标时的 2D 入口区（宽 <= 320*dpi，高 <= 96*dpi）。
-    EmptyBoxEntry {
-        grab_rect: ScreenRect,
-        inner_rel: ScreenRect,
-        est_line_height: f32,
-        before_img: RawBgraImage,
-    },
 }
-
-fn try_empty_edit_entry_rect(elem: &IUIAutomationElement) -> Option<(ScreenRect, ScreenRect, f32)> {
-    // SAFETY: 在 MTA 线程只读查询控件类型，仅对可编辑/自定义输入框容器启用空框 2D 入口扫描，绝不扫顶层标题栏。
-    let ctrl_type = unsafe { elem.CurrentControlType() }.ok()?;
-    let allowed = ctrl_type == UIA_EditControlTypeId
-        || ctrl_type == UIA_DocumentControlTypeId
-        || ctrl_type == UIA_ComboBoxControlTypeId
-        || ctrl_type == UIA_CustomControlTypeId
-        || ctrl_type == UIA_PaneControlTypeId
-        || ctrl_type == UIA_GroupControlTypeId;
-    if !allowed {
-        return None;
-    }
-
-    // SAFETY: 只读查询焦点编辑框的物理屏幕边界矩形。
-    let rect = unsafe { elem.CurrentBoundingRectangle() }.ok()?;
-    let w = rect.right - rect.left;
-    let h = rect.bottom - rect.top;
-    if !(40..=2600).contains(&w) || !(16..=460).contains(&h) {
-        return None;
-    }
-
-    let dpi = query_dpi_scale_at_point(rect.left + 8, rect.top + 8);
-    let est_line_height = (20.0 * dpi).clamp(16.0, 44.0);
-    let inset = if w > 24 && h > 16 { 4 } else { 2 };
-    let inner_left_abs = rect.left + inset;
-    let inner_top_abs = rect.top + inset;
-    let max_entry_w = (320.0 * dpi).round() as i32;
-    let max_entry_h = (96.0 * dpi).round() as i32;
-    let inner_right_abs = (inner_left_abs + max_entry_w).min(rect.right - inset);
-    let inner_bottom_abs = (inner_top_abs + max_entry_h).min(rect.bottom - inset);
-    if inner_right_abs <= inner_left_abs + 8 || inner_bottom_abs <= inner_top_abs + 8 {
-        return None;
-    }
-
-    let pad = 3i32;
-    let grab_rect = ScreenRect {
-        left: inner_left_abs - pad,
-        top: inner_top_abs - pad,
-        right: inner_right_abs + pad,
-        bottom: inner_bottom_abs + pad,
-    };
-    let inner_rel = ScreenRect {
-        left: pad,
-        top: pad,
-        right: pad + (inner_right_abs - inner_left_abs),
-        bottom: pad + (inner_bottom_abs - inner_top_abs),
-    };
-    Some((grab_rect, inner_rel, est_line_height))
-}
-
-fn chat_entry_bounds(elem: &IUIAutomationElement) -> Option<ScreenRect> {
-    // SAFETY: 仅读取当前焦点控件的类型和物理坐标。
-    let class = unsafe { elem.CurrentClassName() }.ok()?;
-    if class.to_string() != "mmui::ChatInputField" {
-        return None;
-    }
-    let r = unsafe { elem.CurrentBoundingRectangle() }.ok()?;
-    if r.right - r.left < 40 || !(16..=160).contains(&(r.bottom - r.top)) {
-        return None;
-    }
-    Some(ScreenRect {
-        left: r.left,
-        top: r.top,
-        right: r.right.min(r.left + 192),
-        bottom: r.bottom,
-    })
-}
-
-fn chat_entry_frame(elem: &IUIAutomationElement) -> Option<(ScreenRect, RawBgraImage, Option<CaretRect>)> {
-    use crate::capture::{inspect_empty_entry, EntryFrame};
-    let rect = chat_entry_bounds(elem)?;
-    let img = capture_screen_bgra(rect)?;
-    let caret = match inspect_empty_entry(&img) {
-        EntryFrame::Other => return None,
-        EntryFrame::Blank => None,
-        EntryFrame::Caret(bar) => Some(CaretRect {
-            x: (rect.left + bar.left) as f32,
-            y: (rect.top + bar.top) as f32,
-            line_height: (bar.bottom - bar.top) as f32,
-        }),
-    };
-    if debug_log::is_enabled() {
-        debug_log::log_event("CARET", &format!("chat_entry={caret:?}"));
-    }
-    Some((rect, img, caret))
-}
-
 fn capture_preedit_baseline_for_session(
     uia: Option<&IUIAutomation>,
     fg_hwnd: HWND,
@@ -1266,19 +1177,34 @@ fn capture_preedit_baseline_for_session(
     };
     // SAFETY: 读取前景线程 GUI 光标信息，并检查当前 IME 是否已通过 Shift 切换为英文模式。
     let has_gui = unsafe { GetGUIThreadInfo(fg_tid, &mut gui_info) }.is_ok();
-    if detect_ime_mode(fg_hwnd, fg_tid, has_gui.then_some(&gui_info)) == ImeMode::CjkEnglish {
-        if let Some(s) = session.as_mut().filter(|s| s.hwnd == fg_raw) {
-            s.composition_anchor_caret = None;
-            s.preedit_visual_right = None;
-            s.last_preedit_strip = None;
-        }
+    let s = session.as_mut().filter(|s| s.hwnd == fg_raw)?;
+    let live = if seeded_elem.is_none() {
+        uia.and_then(|u| unsafe { u.GetFocusedElement() }.ok())
+    } else { None };
+    let elem_ref = seeded_elem.or(live.as_ref());
+    if unsafe { GetForegroundWindow() } != fg_hwnd
+        || check_is_password_field(elem_ref, fg_hwnd, has_gui.then_some(&gui_info))
+    { return None; }
+
+    let mode = detect_ime_mode(fg_hwnd, fg_tid, has_gui.then_some(&gui_info));
+    if !matches!(mode, ImeMode::CjkNative | ImeMode::CjkUnknown)
+        && elem_ref.and_then(active_composition).is_none()
+    {
+        s.composition_anchor_caret = None;
+        s.preedit_visual_right = None;
+        s.last_preedit_strip = None;
         return None;
     }
-
-    let s = session.as_mut().filter(|s| s.hwnd == fg_raw)?;
-
     // 1. 若已经在拼写当前词（第 2~N 个拼音字母），直接复用 1D 行带与上一帧缓存，零竞态
+    if s.updated_at.elapsed() > Duration::from_secs(2) {
+        s.composition_anchor_caret = None;
+        s.preedit_visual_right = None;
+        s.last_preedit_strip = None;
+    }
     if let Some(anchor_c) = s.composition_anchor_caret {
+        if !visible_preedit(fg_hwnd, anchor_c.x as i32, (anchor_c.y + anchor_c.line_height / 2.0) as i32, anchor_c.line_height as i32) {
+            return None;
+        }
         let (grab_rect, inner_rel) = compute_preedit_strip_rects(anchor_c);
         let before_img = if let Some((cached_rect, ref cached_img)) = s.last_preedit_strip {
             if cached_rect == grab_rect {
@@ -1297,45 +1223,28 @@ fn capture_preedit_baseline_for_session(
         });
     }
 
-    // 2. 新词首字：确认实时焦点控件与实时光标（防止同窗口切换微信聊天后沿用旧聊天的过期光标）
-    let live_elem_holder;
-    let elem_ref = if let Some(e) = seeded_elem {
-        Some(e)
-    } else {
-        live_elem_holder = uia
-            .as_ref()
-            .and_then(|u| unsafe { u.GetFocusedElement() }.ok());
-        live_elem_holder.as_ref()
-    };
 
-    if check_is_password_field(elem_ref, fg_hwnd, has_gui.then_some(&gui_info)) {
-        return None;
-    }
 
-    // 首次按键到达定位线程时，微信可能已经画完首字。优先使用获得焦点时的空帧。
-    if let Some(rect) = elem_ref.and_then(chat_entry_bounds) {
-        if s.has_uia_text && s.prev_tail.is_empty() {
-            let cached = s.last_preedit_strip.as_ref().filter(|(r, _)| *r == rect);
-            let img = match cached {
-                Some((_, image)) => image.clone(),
-                None => capture_screen_bgra(rect)?,
-            };
-            let mut inner = ScreenRect { left: 0, top: 0, right: img.width, bottom: img.height };
-            if let Some(anchor) = cached.and(s.prev_caret) {
-                inner.top = (anchor.y as i32 - rect.top - 2).max(0);
-                inner.bottom = (anchor.y as i32 - rect.top + anchor.line_height as i32 + 2).min(img.height);
+    if let Some((rect, img)) = &s.last_preedit_strip {
+        if Some(*rect) == elem_ref.and_then(entry_bounds)
+            && s.updated_at.elapsed() < Duration::from_secs(2)
+        {
+            let measured = s.prev_caret.or_else(|| {
+                entry_frame(fg_hwnd, elem_ref?, s.last_preedit_strip.as_ref())?.2
+            });
+            if let Some(anchor) = measured {
+                if !visible_preedit(fg_hwnd, anchor.x as i32, (anchor.y + anchor.line_height / 2.0) as i32, anchor.line_height as i32) {
+                    return None;
+                }
+                let inner_rel = ScreenRect {
+                    left: 0, right: img.width,
+                    top: (anchor.y as i32 - rect.top - 2).max(0),
+                    bottom: (anchor.y as i32 - rect.top + anchor.line_height as i32 + 2).min(img.height),
+                };
                 return Some(PreeditBaseline::LineStrip {
-                    anchor, grab_rect: rect, inner_rel: inner, before_img: img,
+                    anchor, grab_rect: *rect, inner_rel, before_img: img.clone(),
                 });
             }
-            // 候选窗阴影会覆盖输入框下沿，仅在首行文字区域寻找第一个拼音字母。
-            let height = (img.height as f32 * 0.67).clamp(14.0, 48.0);
-            inner.bottom = (height * 1.18).round().min(img.height as f32) as i32;
-            return Some(PreeditBaseline::EmptyBoxEntry {
-                grab_rect: rect, inner_rel: inner,
-                est_line_height: height,
-                before_img: img,
-            });
         }
     }
 
@@ -1346,6 +1255,17 @@ fn capture_preedit_baseline_for_session(
             .0
     };
 
+    if live_caret.is_none() && s.has_uia_text && s.prev_tail.is_empty() {
+        if let Some((rect, img, Some(anchor))) = elem_ref.and_then(|e| entry_frame(fg_hwnd, e, None)) {
+            return Some(PreeditBaseline::LineStrip {
+                anchor, grab_rect: rect,
+                inner_rel: ScreenRect { left: 0, right: img.width,
+                    top: (anchor.y as i32 - rect.top - 2).max(0),
+                    bottom: (anchor.y as i32 - rect.top + anchor.line_height as i32 + 2).min(img.height) },
+                before_img: img,
+            });
+        }
+    }
     if let Some(anchor_c) = live_caret {
         let (grab_rect, inner_rel) = compute_preedit_strip_rects(anchor_c);
         let before_img = capture_screen_bgra(grab_rect)?;
@@ -1356,17 +1276,7 @@ fn capture_preedit_baseline_for_session(
             before_img,
         });
     }
-
-    // 3. 微信 Qt 6 空对话框尚无光标坐标：捕获焦点编辑框左上 2D 入口区，首字识别后自动反推光标锚点
-    let elem = elem_ref?;
-    let (grab_rect, inner_rel, est_line_height) = try_empty_edit_entry_rect(elem)?;
-    let before_img = capture_screen_bgra(grab_rect)?;
-    Some(PreeditBaseline::EmptyBoxEntry {
-        grab_rect,
-        inner_rel,
-        est_line_height,
-        before_img,
-    })
+    None
 }
 
 fn try_build_overlay_command(
@@ -1396,7 +1306,7 @@ fn try_build_overlay_command(
     // 1. 隐私保护：双重密码框检测（UIA `IsPassword` + Win32 `ES_PASSWORD`）
     let is_password =
         check_is_password_field(focused_elem.as_ref(), fg_hwnd, has_gui.then_some(&gui_info));
-    if is_password && cfg.password_mask_mode != PasswordMaskMode::Bullet {
+    if is_password {
         LOCATOR_BLOCKED_PASSWORD.fetch_add(1, Ordering::Relaxed);
         record_activity(target_proc.map(str::to_string), "密码框隐私保护跳过");
         if debug_log::is_enabled() {
@@ -1408,19 +1318,43 @@ fn try_build_overlay_command(
         return ProbeOutcome::DoneNoOp;
     }
 
+    if unsafe { GetForegroundWindow() } != fg_hwnd { return ProbeOutcome::CancelAndDone; }
+    let composition = focused_elem.as_ref().and_then(active_composition);
     let (primary_caret, curr_gui_caret) = locate_caret_rect(
         uia,
         focused_elem.as_ref(),
         fg_hwnd,
         has_gui.then_some(&gui_info),
     );
+    if attempt == 0 && debug_log::is_enabled() {
+        debug_log::log_event("CARET", &format!("primary={primary_caret:?} gui={curr_gui_caret:?} composing={}", composition.is_some()));
+    }
     let session_same_hwnd = session.as_ref().filter(|s| s.hwnd == fg_hwnd.0 as isize);
     let prev_caret_opt = session_same_hwnd.and_then(|s| s.prev_caret);
     let prev_gui_caret_opt = session_same_hwnd.and_then(|s| s.prev_gui_caret);
     let existing_anchor = session_same_hwnd.and_then(|s| s.composition_anchor_caret);
     let existing_preedit_right = session_same_hwnd.and_then(|s| s.preedit_visual_right);
-    let prev_box_estimate = session_same_hwnd.and_then(|s| s.estimated_box_caret);
 
+    // 预编辑仅可复用同一控件内实测的插入点。普通提交必须重新获取光标。
+    let anchored_preedit = pre_key_strip.is_some() && !ev.is_vk_packet
+        && matches!(ev.payload, KeyPayload::Char(ch) if is_pinyin_char(ch));
+    if primary_caret.is_none() && !anchored_preedit {
+        if !is_final_attempt { return ProbeOutcome::Retry; }
+        LOCATOR_NO_CARET_COUNT.fetch_add(1, Ordering::Relaxed);
+        record_activity(target_proc.map(str::to_string), "未确认活动光标");
+        if debug_log::is_enabled() {
+            debug_log::log_event("NOOP", &format!("reason=no_active_caret proc={}", target_proc.unwrap_or("unknown")));
+        }
+        // 保留同一焦点的已提交文本基线，供悬浮组词结束后做整词差分。
+        if let Some(s) = session.as_mut() {
+            s.prev_caret = None;
+            s.prev_gui_caret = None;
+            s.composition_anchor_caret = None;
+            s.preedit_visual_right = None;
+            s.last_preedit_strip = None;
+        }
+        return ProbeOutcome::DoneNoOp;
+    }
     let primary_advanced = match (prev_caret_opt, primary_caret) {
         (Some(p), Some(c)) => (c.x - p.x) >= 1.8 && (c.y - p.y).abs() <= c.line_height * 0.7,
         _ => false,
@@ -1475,7 +1409,6 @@ fn try_build_overlay_command(
                     composition_anchor_caret: None,
                     preedit_visual_right: None,
                     last_preedit_strip: None,
-                    estimated_box_caret: None,
                     updated_at: Instant::now(),
                 });
                 return ProbeOutcome::CancelAndDone;
@@ -1518,8 +1451,8 @@ fn try_build_overlay_command(
     // 计算本次输入的真实新字符预算：
     // 普通英文单键最多只新增 1 个字符，绝不允许把前面已输入的字母混入本批次；
     // 只有空格/回车/中文选词数字上屏或 VK_PACKET 等才允许最多提取 3 字/整词。
-    let ime_mode = if is_password {
-        ImeMode::None
+    let ime_mode = if composition.is_some() {
+        ImeMode::CjkNative
     } else {
         detect_ime_mode(fg_hwnd, ev.fg_tid, has_gui.then_some(&gui_info))
     };
@@ -1543,7 +1476,7 @@ fn try_build_overlay_command(
     let mut has_uia_caret_range = false;
     let mut uia_detected_cjk_commit = false;
     let mut cold_seed_race_recovered = false;
-    if !is_password {
+    if primary_caret.is_some() {
         if let Some(elem) = focused_elem.as_ref() {
             if let Some((caret_range_opt, curr_tail)) =
                 read_uia_caret_and_tail(uia, elem, TAIL_WINDOW_CHARS)
@@ -1609,7 +1542,6 @@ fn try_build_overlay_command(
                             composition_anchor_caret: None,
                             preedit_visual_right: None,
                             last_preedit_strip: None,
-                            estimated_box_caret: None,
                             updated_at: Instant::now(),
                         });
                         return ProbeOutcome::CancelAndDone;
@@ -1638,7 +1570,6 @@ fn try_build_overlay_command(
                             composition_anchor_caret: None,
                             preedit_visual_right: None,
                             last_preedit_strip: None,
-                            estimated_box_caret: None,
                             updated_at: Instant::now(),
                         });
                         return if has_newline_insert {
@@ -1674,7 +1605,6 @@ fn try_build_overlay_command(
                             composition_anchor_caret: next_anchor,
                             preedit_visual_right: None,
                             last_preedit_strip: None,
-                            estimated_box_caret: None,
                             updated_at: Instant::now(),
                         });
                         return ProbeOutcome::DoneNoOp;
@@ -1730,7 +1660,6 @@ fn try_build_overlay_command(
                                 composition_anchor_caret: None,
                                 preedit_visual_right: None,
                                 last_preedit_strip: None,
-                                estimated_box_caret: None,
                                 updated_at: Instant::now(),
                             });
                             return ProbeOutcome::CancelAndDone;
@@ -1760,7 +1689,6 @@ fn try_build_overlay_command(
                                 composition_anchor_caret: if is_ime_commit { None } else { next_anchor },
                                 preedit_visual_right: None,
                                 last_preedit_strip: None,
-                                estimated_box_caret: None,
                                 updated_at: Instant::now(),
                             });
                             return ProbeOutcome::Emit(OverlayCommand::SpawnBatch {
@@ -1792,7 +1720,6 @@ fn try_build_overlay_command(
                             },
                             preedit_visual_right: None,
                             last_preedit_strip: None,
-                            estimated_box_caret: None,
                             updated_at: Instant::now(),
                         });
                     } else {
@@ -1811,7 +1738,6 @@ fn try_build_overlay_command(
                         composition_anchor_caret: None,
                         preedit_visual_right: None,
                         last_preedit_strip: None,
-                        estimated_box_caret: None,
                         updated_at: Instant::now(),
                     });
                     return ProbeOutcome::CancelAndDone;
@@ -1853,7 +1779,7 @@ fn try_build_overlay_command(
             || (!ev.is_vk_packet && fallback_chars.iter().any(|c| !is_pinyin_char(*c))));
 
     // 2.5 策略 B-Preedit（冻结光标/隐藏光标/空框冷启动行内预编辑像素 Diff）：
-    // 专治微信 4.x (Qt 6) 空对话框首字无光标，以及组词阶段微软拼音光标停在原地或隐藏的问题。
+    // 只能在已验证的预编辑行寻找变化，不能扫描候选窗推断插入点。
     if should_try_preedit_pixel_diff(
         cfg.ime_show_pinyin,
         is_password,
@@ -1876,7 +1802,9 @@ fn try_build_overlay_command(
                             && (cc.x - anchor_c.x).abs() <= 4.0
                     })
                     .unwrap_or(true);
-                if caret_near_anchor {
+                if caret_near_anchor && composition.map_or(true, |r| {
+                    anchor_c.y < r.bottom as f32 && anchor_c.y + anchor_c.line_height > r.top as f32
+                }) {
                     if let Some(after_img) = capture_screen_bgra(*grab_rect) {
                         let search_left_rel = existing_preedit_right
                             .map(|r| (r - grab_rect.left - 1).max(inner_rel.left))
@@ -1940,7 +1868,6 @@ fn try_build_overlay_command(
                                             capture_screen_bgra(next).map(|img| (next, img))
                                         }
                                     },
-                                    estimated_box_caret: None,
                                     updated_at: Instant::now(),
                                 });
                                 return ProbeOutcome::Emit(OverlayCommand::SpawnBatch {
@@ -1964,75 +1891,7 @@ fn try_build_overlay_command(
                     }
                 }
             }
-            Some(PreeditBaseline::EmptyBoxEntry {
-                grab_rect,
-                inner_rel,
-                est_line_height,
-                before_img,
-            }) => {
-                if let Some(after_img) = capture_screen_bgra(*grab_rect) {
-                    let same_hwnd_now =
-                        session.as_ref().filter(|s| s.hwnd == fg_hwnd.0 as isize);
-                    let session_prev_tail_empty = same_hwnd_now
-                        .map(|s| s.prev_tail.is_empty())
-                        .unwrap_or(true);
-                    let allow_race_fallback =
-                        attempt >= 1 && session_prev_tail_empty && existing_anchor.is_none();
-                    if let Some(m) = diff_preedit_2d_entry_from_buffers(
-                        before_img,
-                        &after_img,
-                        *grab_rect,
-                        *inner_rel,
-                        *est_line_height,
-                        allow_race_fallback,
-                        cfg.enable_bg_mask,
-                    ) {
-                        let discovered_anchor = CaretRect {
-                            x: m.anchor_x,
-                            y: m.line_top,
-                            line_height: m.est_line_height,
-                        };
-                        let (strip_grab, _) = compute_preedit_strip_rects(discovered_anchor);
-                        let cached_strip =
-                            capture_screen_bgra(strip_grab).map(|img| (strip_grab, img));
-                        let cell_rect = m.cell.screen_rect;
-                        let dpi = query_dpi_scale_at_point(cell_rect.left, cell_rect.top);
-                        let preserved_tail = same_hwnd_now
-                            .map(|s| s.prev_tail.clone())
-                            .unwrap_or_default();
-                        let preserved_has_uia =
-                            same_hwnd_now.map(|s| s.has_uia_text).unwrap_or(false);
-                        *session = Some(FocusSession {
-                            hwnd: fg_hwnd.0 as isize,
-                            prev_tail: preserved_tail,
-                            has_uia_text: preserved_has_uia,
-                            prev_caret: curr_caret.or(Some(discovered_anchor)),
-                            prev_gui_caret: curr_gui_caret,
-                            composition_anchor_caret: Some(discovered_anchor),
-                            preedit_visual_right: Some(cell_rect.right),
-                            last_preedit_strip: cached_strip,
-                            estimated_box_caret: None,
-                            updated_at: Instant::now(),
-                        });
-                        return ProbeOutcome::Emit(OverlayCommand::SpawnBatch {
-                            events: vec![SpawnGlyphEvent {
-                                screen_rect: cell_rect,
-                                dpi_scale: dpi,
-                                bg_color: m.cell.bg_color,
-                                use_bg_mask: m.cell.use_bg_mask,
-                                captured_glyph: m.cell.glyph,
-                                fallback_char: fallback_chars.last().copied(),
-                                fallback_fg_color: rgb_u8_to_f32(m.cell.fg_color),
-                                delay_ms: 0,
-                            }],
-                            is_ime_commit: false,
-                        });
-                    }
-                }
-                if !is_final_attempt {
-                    return ProbeOutcome::Retry;
-                }
-            }
+
             None => {}
         }
     }
@@ -2056,7 +1915,7 @@ fn try_build_overlay_command(
         return ProbeOutcome::Retry;
     }
 
-    // 3. 策略 B 前光标位移不变量守卫（非 UIA 或密码框场景）：
+    // 3. 策略 B 前光标位移不变量守卫（非 UIA 场景）：
     // 若同一行内光标未右移（例如 TSF 延迟或处于悬浮候选框组词中），检查是否为行内拼音缩窄/等宽上屏；否则绝不回溯抓取左侧旧字符。
     let mut inline_commit_anchor: Option<CaretRect> = None;
     if let (Some(prev_c), Some(curr_c)) = (effective_prev_caret, curr_caret) {
@@ -2095,8 +1954,8 @@ fn try_build_overlay_command(
         }
     }
 
-    // 4. 策略 B：密码框（不读取明文！）或 Chromium MSAA / 无完整 UIA TextRange 应用
-    //    依据光标水平位移区间 [anchor_x .. curr_x] 直接从桌面截取已渲染字符/密文圆点并垂直投影切分
+    // 4. 策略 B：使用已验证的光标位移定位新增文字。
+    //    依据光标水平位移区间 [anchor_x .. curr_x] 直接从桌面截取已渲染字符并垂直投影切分
     if let Some(curr_c) = curr_caret {
         if ime_mode == ImeMode::CjkUnknown
             && ev.payload == KeyPayload::SpaceOrCommit
@@ -2228,9 +2087,7 @@ fn try_build_overlay_command(
                         .into_iter()
                         .enumerate()
                         .map(|(i, cell)| {
-                            let fallback_ch = if is_password {
-                                Some('•')
-                            } else if is_commit_mode {
+                            let fallback_ch = if is_commit_mode {
                                 None
                             } else {
                                 fallback_chars.get(i).copied()
@@ -2261,36 +2118,22 @@ fn try_build_overlay_command(
         }
     }
 
-    // 5. 策略 C：冷启动首字/空框整词/换行与多级结构化定位兜底
-    //    （无标准光标时，依次回退至 UIA 焦点控件框估算 / Win32 焦点客户区估算 / 鼠标指针）
+    // 只有当前光标真实存在且缺少前帧时才允许单字补采。
     let is_cold_empty_ime_commit = prev_caret_opt.is_none()
         && curr_caret.is_some()
         && is_multi_commit
         && is_cjk_possible
         && !is_password;
     let is_char_payload =
-        matches!(ev.payload, KeyPayload::Char(_)) || is_password || is_cold_empty_ime_commit;
+        matches!(ev.payload, KeyPayload::Char(_)) || is_cold_empty_ime_commit;
 
-    let structural_fallback = if is_final_attempt && is_char_payload && curr_caret.is_none() {
-        locate_structural_fallback_caret(
-            focused_elem.as_ref(),
-            fg_hwnd,
-            has_gui.then_some(&gui_info),
-            prev_box_estimate,
-            is_password,
-        )
-    } else {
-        None
-    };
-
-    if !should_allow_strategy_c_or_structural(
+    if !should_allow_strategy_c(
         is_final_attempt,
         is_char_payload,
         uia_text_unchanged_pending,
         effective_prev_caret,
         curr_caret,
-        structural_fallback.is_some(),
-        cfg.fallback_to_mouse,
+
     ) {
         if is_final_attempt && curr_caret.is_none() && !uia_text_unchanged_pending && is_char_payload {
             LOCATOR_NO_CARET_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -2312,52 +2155,7 @@ fn try_build_overlay_command(
         };
     }
 
-    let mut used_fallback_source: Option<(&'static str, ScreenRect)> = None;
-    let fallback_pos = curr_caret
-        .or_else(|| {
-            structural_fallback.map(|(rect, caret, src)| {
-                used_fallback_source = Some((src, rect));
-                caret
-            })
-        })
-        .or_else(|| {
-            if cfg.fallback_to_mouse {
-                let mut pt = POINT::default();
-                // SAFETY: 读取全局鼠标位置。
-                if unsafe { GetCursorPos(&mut pt) }.is_ok() {
-                    Some(CaretRect {
-                        x: pt.x as f32,
-                        y: pt.y as f32,
-                        line_height: cfg.font_size.max(16.0),
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        });
-
-    if let Some(pos) = fallback_pos {
-        if let Some((src, box_rect)) = used_fallback_source {
-            if debug_log::is_enabled() {
-                debug_log::log_event(
-                    "FALLBACK",
-                    &format!(
-                        "src={} proc={} box=({},{},{},{}) pos=({:.0},{:.0},h={:.0})",
-                        src,
-                        target_proc.unwrap_or("unknown"),
-                        box_rect.left,
-                        box_rect.top,
-                        box_rect.right,
-                        box_rect.bottom,
-                        pos.x,
-                        pos.y,
-                        pos.line_height
-                    ),
-                );
-            }
-        }
+    if let Some(pos) = curr_caret {
         if is_cold_empty_ime_commit {
             if let Some(c) = curr_caret {
                 let max_w = c.line_height * (MAX_IME_COMMIT_GLYPHS as f32 + 0.5);
@@ -2412,11 +2210,7 @@ fn try_build_overlay_command(
             }
         }
 
-        let ch = if is_password {
-            Some('•')
-        } else {
-            fallback_chars.last().copied()
-        };
+        let ch = fallback_chars.last().copied();
         if let Some(ch) = ch {
             if is_cjk_possible
                 && !ev.is_vk_packet
@@ -2434,16 +2228,7 @@ fn try_build_overlay_command(
                 return ProbeOutcome::DoneNoOp;
             }
 
-            if let Some((_, box_rect)) = used_fallback_source {
-                update_session_with_box_estimate(
-                    session,
-                    fg_hwnd,
-                    curr_gui_caret,
-                    (box_rect, pos),
-                );
-            } else {
-                update_session_caret(session, fg_hwnd, curr_caret, curr_gui_caret, None);
-            }
+            update_session_caret(session, fg_hwnd, curr_caret, curr_gui_caret, None);
             let dpi = query_dpi_scale_at_point(pos.x as i32, pos.y as i32);
             let est_w = if ch.is_ascii() {
                 (pos.line_height * 0.56).round().max(9.0) as i32
@@ -2484,19 +2269,6 @@ fn try_build_overlay_command(
                 }
             }
 
-            return ProbeOutcome::Emit(OverlayCommand::SpawnBatch {
-                events: vec![SpawnGlyphEvent {
-                    screen_rect: guess_rect,
-                    dpi_scale: dpi,
-                    bg_color: (0, 0, 0),
-                    use_bg_mask: false,
-                    captured_glyph: None,
-                    fallback_char: Some(ch),
-                    fallback_fg_color: cfg.parse_primary_color(),
-                    delay_ms: 0,
-                }],
-                is_ime_commit: false,
-            });
         }
     }
 
@@ -2516,33 +2288,6 @@ fn try_build_overlay_command(
     ProbeOutcome::DoneNoOp
 }
 
-fn update_session_with_box_estimate(
-    session: &mut Option<FocusSession>,
-    fg_hwnd: HWND,
-    gui_caret: Option<CaretRect>,
-    estimate: (ScreenRect, CaretRect),
-) {
-    if let Some(s) = session.as_mut() {
-        if s.hwnd == fg_hwnd.0 as isize {
-            s.prev_gui_caret = gui_caret;
-            s.estimated_box_caret = Some(estimate);
-            s.updated_at = Instant::now();
-            return;
-        }
-    }
-    *session = Some(FocusSession {
-        hwnd: fg_hwnd.0 as isize,
-        prev_tail: Vec::new(),
-        has_uia_text: false,
-        prev_caret: None,
-        prev_gui_caret: gui_caret,
-        composition_anchor_caret: None,
-        preedit_visual_right: None,
-        last_preedit_strip: None,
-        estimated_box_caret: Some(estimate),
-        updated_at: Instant::now(),
-    });
-}
 
 fn update_session_caret(
     session: &mut Option<FocusSession>,
@@ -2558,7 +2303,6 @@ fn update_session_caret(
             s.composition_anchor_caret = composition_anchor_caret;
             s.preedit_visual_right = None;
             s.last_preedit_strip = None;
-            s.estimated_box_caret = None;
             s.updated_at = Instant::now();
             return;
         }
@@ -2572,7 +2316,6 @@ fn update_session_caret(
         composition_anchor_caret,
         preedit_visual_right: None,
         last_preedit_strip: None,
-        estimated_box_caret: None,
         updated_at: Instant::now(),
     });
 }
@@ -2656,71 +2399,6 @@ fn read_uia_value_tail(elem: &IUIAutomationElement, max_chars: usize) -> Option<
     Some(text.chars().skip(skip).collect())
 }
 
-fn obtain_uia_caret_range(
-    uia: Option<&IUIAutomation>,
-    elem: &IUIAutomationElement,
-) -> Option<IUIAutomationTextRange> {
-    if let Some(r) = obtain_uia_caret_range_on_elem(elem) {
-        return Some(r);
-    }
-
-    // Chromium 网页富文本中 `GetFocusedElement` 有时落到内层子文本节点，向上查 1 层父元素兼容。
-    if let Some(u) = uia {
-        // SAFETY: 获取全局 `ControlViewWalker` 只读向上遍历父节点。
-        if let Ok(walker) = unsafe { u.ControlViewWalker() } {
-            if let Ok(parent) = unsafe { walker.GetParentElement(elem) } {
-                return obtain_uia_caret_range_on_elem(&parent);
-            }
-        }
-    }
-    None
-}
-
-fn collapse_range_to_start_if_non_empty(range: &IUIAutomationTextRange) {
-    // SAFETY: 仅只读查询 `GetText(1)`；若存在非空选区（如自动补全高亮或 IME 选区），克隆范围并将 End 折叠到 Start。
-    if let Ok(bstr) = unsafe { range.GetText(1) } {
-        if !bstr.is_empty() {
-            if let Ok(cloned) = unsafe { range.Clone() } {
-                let _ = unsafe {
-                    range.MoveEndpointByRange(
-                        TextPatternRangeEndpoint_End,
-                        &cloned,
-                        TextPatternRangeEndpoint_Start,
-                    )
-                };
-            }
-        }
-    }
-}
-
-fn obtain_uia_caret_range_on_elem(elem: &IUIAutomationElement) -> Option<IUIAutomationTextRange> {
-    // SAFETY: 优先 `TextPattern2::GetCaretRange`。
-    if let Ok(tp2) = unsafe { elem.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id) }
-    {
-        let mut is_active = BOOL::default();
-        // SAFETY: `is_active` 为有效栈指针。
-        if let Ok(range) = unsafe { tp2.GetCaretRange(&mut is_active) } {
-            collapse_range_to_start_if_non_empty(&range);
-            return Some(range);
-        }
-    }
-
-    // SAFETY: 次选 `TextPattern::GetSelection`。
-    if let Ok(tp) = unsafe { elem.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
-    {
-        if let Ok(arr) = unsafe { tp.GetSelection() } {
-            let len = unsafe { arr.Length() }.unwrap_or(0);
-            if len > 0 {
-                if let Ok(range) = unsafe { arr.GetElement(0) } {
-                    collapse_range_to_start_if_non_empty(&range);
-                    return Some(range);
-                }
-            }
-        }
-    }
-    None
-}
-
 /// 利用 `caret_range` 向前回溯逐个获取新增字符的屏幕边界矩形并提取原生像素纹理，
 /// 同时返回是否因命中二维几何屏障而拦截了滞后旧字符矩形，以及本次新增字符是否跨越多行。
 fn build_uia_diff_batch(
@@ -2784,7 +2462,7 @@ fn build_uia_diff_batch(
                 .map(|actual| actual == ch)
                 .unwrap_or(false);
             if char_matches {
-                if let Some(mut rect) = query_text_range_screen_rect(&cursor) {
+                if let Some(mut rect) = query_text_range_screen_rect(&cursor, false) {
                     let dpi = query_dpi_scale_at_point(rect.left, rect.top);
                     // 最靠近闪烁光标的字符：右边界直接止步于光标左边缘 `c.x.floor()`，绝不额外多扣 2px 切掉窄字母 `j`/`l`
                     if steps_back == 1 {
@@ -2817,7 +2495,10 @@ fn build_uia_diff_batch(
                 }
             }
             // 将 End 精确收拢到当前 Start，兼容各类 UIA 提供者继续往左扫描。
-            collapse_range_to_start_if_non_empty(&cursor);
+            // SAFETY: 只修改用于逐字测量的副本，不改变编辑器选区。
+            if unsafe { cursor.MoveEndpointByRange(TextPatternRangeEndpoint_End, &cursor, TextPatternRangeEndpoint_Start) }.is_err() {
+                break;
+            }
         }
 
         current_offset_from_end = steps_back;
@@ -2871,7 +2552,7 @@ fn build_uia_diff_batch(
     (results, had_blocked_stale_rects, false)
 }
 
-fn query_text_range_screen_rect(range: &IUIAutomationTextRange) -> Option<ScreenRect> {
+fn query_text_range_screen_rect(range: &IUIAutomationTextRange, composition: bool) -> Option<ScreenRect> {
     // SAFETY: `GetBoundingRectangles` 分配的 `SAFEARRAY` 立即托管给 `OwnedSafeArray`。
     let raw_sa = unsafe { range.GetBoundingRectangles() }.ok()?;
     let sa = OwnedSafeArray::from_raw(raw_sa);
@@ -2893,7 +2574,7 @@ fn query_text_range_screen_rect(range: &IUIAutomationTextRange) -> Option<Screen
             || width <= 0.5
             || height <= 2.0
             || height > 240.0
-            || width > height * 2.2
+            || (!composition && width > height * 2.2)
         {
             continue;
         }
@@ -2910,243 +2591,18 @@ fn query_text_range_screen_rect(range: &IUIAutomationTextRange) -> Option<Screen
     last_valid
 }
 
-/// 滑动窗口版字符级 Diff（默认冷启动防重放语义封装，供测试直接调用）。
-///
-/// 返回 `curr` 中所有属于本次新增部分的字符索引列表（按升序排列，最多截取最后 `max_stagger` 个）。
-#[cfg(test)]
-pub fn diff_tail_chars(prev: &[char], curr: &[char], max_stagger: usize) -> Vec<usize> {
-    diff_tail_chars_with_baseline(prev, curr, false, false, max_stagger)
-}
-
-/// 「上一次读到空文本」只有在本次确实可能一次插入多字时才可信：
-/// 同一窗口内切到已有内容的输入框后只敲一个普通键，绝不能把框内已有文字当成新增整段重放。
-fn known_empty_for_diff(
-    prev_known_empty: bool,
-    is_multi_commit: bool,
-    has_anchor: bool,
-    curr_len: usize,
-    single_key_budget: usize,
-) -> bool {
-    prev_known_empty && (is_multi_commit || has_anchor || curr_len <= single_key_budget)
-}
-
-/// 策略 A 的新增字符索引：保留完整尾部窗口（不截断到 13），
-/// 让调用方先过滤空白再判断是否超过 `MAX_BULK_INSERT_CHARS`。
-fn observed_insertions(
-    prev_tail: &[char],
-    curr_tail: &[char],
-    prev_known_empty: bool,
-    allow_disjoint_commit: bool,
-    is_multi_commit: bool,
-    has_anchor: bool,
-    single_key_budget: usize,
-) -> Vec<usize> {
-    let known_empty = known_empty_for_diff(
-        prev_known_empty,
-        is_multi_commit,
-        has_anchor,
-        curr_tail.len(),
-        single_key_budget,
-    );
-    diff_tail_chars_with_baseline(
-        prev_tail,
-        curr_tail,
-        known_empty,
-        allow_disjoint_commit,
-        curr_tail.len(),
-    )
-}
-
-/// 带已知基线语义的滑动窗口字符级 Diff：
-/// - `prev_known_empty`: 明确观测到前一状态为空输入框时，一次提交整词应完整返回全部新字符；
-/// - `allow_disjoint_commit`: 本次确为不超过词组上限的中文整词提交时，即使切换聊天或带占位符也可完整返回新词。
-pub(crate) fn diff_tail_chars_with_baseline(
-    prev: &[char],
-    curr: &[char],
-    prev_known_empty: bool,
-    allow_disjoint_commit: bool,
-    max_stagger: usize,
-) -> Vec<usize> {
-    if curr.is_empty() || max_stagger == 0 || prev == curr {
-        return Vec::new();
-    }
-
-    if prev.is_empty() {
-        let mut indices = if prev_known_empty || allow_disjoint_commit {
-            (0..curr.len()).collect::<Vec<_>>()
-        } else {
-            let start = curr.len().saturating_sub(1);
-            (start..curr.len()).collect::<Vec<_>>()
-        };
-        if indices.len() > max_stagger {
-            let drop_n = indices.len() - max_stagger;
-            indices.drain(0..drop_n);
-        }
-        return indices;
-    }
-
-    // 候选方案 1：标准前后缀精确 Diff
-    let mut prefix = 0;
-    while prefix < prev.len() && prefix < curr.len() && prev[prefix] == curr[prefix] {
-        prefix += 1;
-    }
-    // 纯尾删：没有任何新增字；继续做滑窗对齐会在重复文本里误选旧字。
-    if prefix == curr.len() {
-        return Vec::new();
-    }
-    // 纯尾部追加：新增字就是前缀之后的部分。
-    if prefix == prev.len() {
-        return (prefix.max(curr.len().saturating_sub(max_stagger))..curr.len()).collect();
-    }
-    let mut prev_end = prev.len();
-    let mut curr_end = curr.len();
-    while prev_end > prefix && curr_end > prefix && prev[prev_end - 1] == curr[curr_end - 1] {
-        prev_end -= 1;
-        curr_end -= 1;
-    }
-    // 只删除了中段/开头字符（保留下来的都来自 prev），没有新增字。
-    if curr_end == prefix {
-        return Vec::new();
-    }
-    // 回车或 Shift 切换中英文直接上屏拼音字母时，输入法会去掉分词撇号（ni'hao -> nihao）：
-    // - 若仅去掉撇号无新增字符（Enter 上屏）：返回空（字母早已上浮过）；
-    // - 若按 Shift 上屏后紧接着敲入了新英文字母（ni'hao -> nihaod）：仅提取真正新增的后缀（'d'）。
-    if prev[prefix..prev_end].contains(&'\'') {
-        let stripped_prev: Vec<char> = prev[prefix..prev_end]
-            .iter()
-            .copied()
-            .filter(|&c| c != '\'')
-            .collect();
-        let curr_mid = &curr[prefix..curr_end];
-        if !stripped_prev.is_empty() && curr_mid.starts_with(&stripped_prev) {
-            let added_start = prefix + stripped_prev.len();
-            let clamp_start = added_start.max(curr_end.saturating_sub(max_stagger));
-            return (clamp_start..curr_end).collect();
-        }
-    }
-    let candidate_std: Option<Vec<usize>> = if curr_end > prefix {
-        Some((prefix..curr_end).collect())
-    } else {
-        None
-    };
-
-    // 候选方案 2：双向滑动窗口平移对齐（覆盖窗口左移 p_pos > 0，以及拼音缩窄为汉字引起的窗口右移 c_pos > 0）
-    let mut best_shift: Option<(usize, Vec<usize>)> = None;
-
-    // 2a. 窗口左移（prev[p_pos..] 与 curr[0..] 的公共前缀）
-    for p_pos in 1..prev.len() {
-        let max_k = (prev.len() - p_pos).min(curr.len());
-        if max_k < 2 {
-            break;
-        }
-        let mut k = 0;
-        while k < max_k && prev[p_pos + k] == curr[k] {
-            k += 1;
-        }
-        if k >= 2 && k < curr.len() {
-            let cand = (k..curr.len()).collect::<Vec<_>>();
-            let replace = match &best_shift {
-                None => true,
-                Some((bk, bc)) => k > *bk || (k == *bk && cand.len() < bc.len()),
-            };
-            if replace {
-                best_shift = Some((k, cand));
-            }
-        }
-    }
-
-    // 2b. 窗口右移（prev[0..] 与 curr[c_pos..] 的公共前缀，如满 40 字时 wo'men -> 我们 多露出左侧旧字）
-    for c_pos in 1..curr.len() {
-        let max_k = prev.len().min(curr.len() - c_pos);
-        if max_k < 2 {
-            break;
-        }
-        let mut k = 0;
-        while k < max_k && prev[k] == curr[c_pos + k] {
-            k += 1;
-        }
-        if k >= 2 && c_pos + k < curr.len() {
-            let cand = ((c_pos + k)..curr.len()).collect::<Vec<_>>();
-            let replace = match &best_shift {
-                None => true,
-                Some((bk, bc)) => k > *bk || (k == *bk && cand.len() < bc.len()),
-            };
-            if replace {
-                best_shift = Some((k, cand));
-            }
-        }
-    }
-
-    let mut indices = match (candidate_std, best_shift) {
-        (Some(std_idx), Some((shift_k, shift_idx))) => {
-            if shift_k > prefix || (shift_k == prefix && shift_idx.len() < std_idx.len()) {
-                shift_idx
-            } else if prefix == 0 {
-                let prev_all_pinyin_or_ws =
-                    prev.iter().all(|c| is_pinyin_char(*c) || c.is_whitespace());
-                if prev_all_pinyin_or_ws {
-                    std_idx
-                } else {
-                    shift_idx
-                }
-            } else {
-                std_idx
-            }
-        }
-        (None, Some((_, shift_idx))) => shift_idx,
-        (Some(std_idx), None) => {
-            if prefix == 0 {
-                let prev_all_pinyin_or_ws =
-                    prev.iter().all(|c| is_pinyin_char(*c) || c.is_whitespace());
-                if prev_all_pinyin_or_ws || allow_disjoint_commit {
-                    std_idx
-                } else {
-                    // 跨段落/占位符切换导致前后完全不相交，绝不重放整段旧汉字，最多取末尾 1 字
-                    let start = curr.len().saturating_sub(1);
-                    (start..curr.len()).collect()
-                }
-            } else {
-                std_idx
-            }
-        }
-        (None, None) => return Vec::new(),
-    };
-
-    if indices.len() > max_stagger {
-        let drop_n = indices.len() - max_stagger;
-        indices.drain(0..drop_n);
-    }
-    indices
-}
-
-fn caret_in_editor(c: CaretRect, bounds: ScreenRect) -> bool {
-    c.x >= bounds.left as f32 - 2.0
-        && c.x <= bounds.right as f32 + 2.0
-        && c.y < bounds.bottom as f32
-        && c.y + c.line_height > bounds.top as f32
-}
-
-fn rich_edit_bounds(info: &GUITHREADINFO) -> Option<ScreenRect> {
-    let mut class = [0u16; 64];
-    // SAFETY: 读取当前焦点子窗口的类名和物理屏幕边界。
-    let n = unsafe { GetClassNameW(info.hwndFocus, &mut class) };
-    if n <= 0 || !String::from_utf16_lossy(&class[..n as usize]).eq_ignore_ascii_case("RichEditD2DPT") {
-        return None;
-    }
-    let mut rect = Default::default();
-    unsafe { GetWindowRect(info.hwndFocus, &mut rect) }.ok()?;
-    Some(ScreenRect { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom })
-}
-
 fn locate_caret_rect(
     uia: Option<&IUIAutomation>,
     focused_elem: Option<&IUIAutomationElement>,
     fg_hwnd: HWND,
     gui_info: Option<&GUITHREADINFO>,
 ) -> (Option<CaretRect>, Option<CaretRect>) {
-    let bounds = gui_info.and_then(rich_edit_bounds);
-    let valid = |c: &CaretRect| bounds.map_or(true, |b| caret_in_editor(*c, b));
-    let native = gui_info.and_then(win32_screen_caret).filter(|(c, _)| valid(c));
+    let bounds = focused_elem.and_then(element_bounds)
+        .or_else(|| gui_info.and_then(native_bounds));
+    let Some(bounds) = bounds else { return (None, None) };
+    let valid = |c: &CaretRect| caret_in_editor(*c, bounds)
+        && visible_point(fg_hwnd, c.x as i32, (c.y + c.line_height / 2.0) as i32);
+    let native = gui_info.filter(|g| g.hwndCaret == g.hwndFocus).and_then(win32_screen_caret).filter(|(c, _)| valid(c));
     // 缩放旧式控件时，辅助功能可能返回未缩放的客户区偏移。
     if let Some((caret, true)) = native {
         return (Some(caret), Some(caret));
@@ -3163,365 +2619,6 @@ fn locate_caret_rect(
         }
     }
     (gui_caret, gui_caret)
-}
-
-fn try_msaa_objid_caret(fg_hwnd: HWND, gui_info: Option<&GUITHREADINFO>) -> Option<CaretRect> {
-    let mut candidates = [HWND::default(), fg_hwnd];
-    if let Some(gi) = gui_info {
-        candidates[0] = gi.hwndFocus;
-    }
-
-    for hwnd in candidates {
-        if hwnd.0.is_null() {
-            continue;
-        }
-        let mut raw_ptr: *mut c_void = std::ptr::null_mut();
-        // SAFETY: `AccessibleObjectFromWindow(..., OBJID_CARET, &IAccessible::IID, ...)`
-        // 在成功时返回一个已增加引用计数的 `IAccessible` COM 接口指针，立即使用 `from_raw` 托管释放。
-        let hr = unsafe {
-            AccessibleObjectFromWindow(hwnd, OBJID_CARET.0 as u32, &IAccessible::IID, &mut raw_ptr)
-        };
-        if hr.is_err() || raw_ptr.is_null() {
-            continue;
-        }
-        // SAFETY: `raw_ptr` 非空且由 `AccessibleObjectFromWindow` 严格按 `IAccessible::IID` 返回。
-        let acc = unsafe { IAccessible::from_raw(raw_ptr) };
-
-        let mut left = 0i32;
-        let mut top = 0i32;
-        let mut width = 0i32;
-        let mut height = 0i32;
-        let var_self = VARIANT::from(CHILDID_SELF as i32);
-        // SAFETY: 调用 `IAccessible::accLocation` 查询屏幕物理像素光标矩形。
-        let loc_res = unsafe {
-            acc.accLocation(&mut left, &mut top, &mut width, &mut height, &var_self)
-        };
-        if loc_res.is_ok() && (4..=240).contains(&height) && !(left == 0 && top == 0) {
-            return Some(CaretRect {
-                x: left as f32,
-                y: top as f32,
-                line_height: height as f32,
-            });
-        }
-    }
-    None
-}
-
-fn try_uia_caret_only(uia: Option<&IUIAutomation>, elem: &IUIAutomationElement) -> Option<CaretRect> {
-    let range = obtain_uia_caret_range(uia, elem)?;
-    if let Some(rect) = query_caret_point_from_range(&range, false) {
-        return Some(rect);
-    }
-    // SAFETY: 光标位于行尾时克隆 range 并将起点回退 1 字符取右边缘。
-    if let Ok(cloned) = unsafe { range.Clone() } {
-        if unsafe {
-            cloned.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -1)
-        }
-        .unwrap_or(0)
-            != 0
-        {
-            if let Some(rect) = query_caret_point_from_range(&cloned, true) {
-                return Some(rect);
-            }
-        }
-    }
-    None
-}
-
-#[inline]
-pub(crate) fn is_valid_caret_sample(
-    left: f32,
-    top: f32,
-    width: f32,
-    height: f32,
-    use_right_edge: bool,
-) -> bool {
-    if !left.is_finite()
-        || !top.is_finite()
-        || !width.is_finite()
-        || !height.is_finite()
-        || height <= 1.0
-        || height > 240.0
-    {
-        return false;
-    }
-    if left.abs() < 0.5 && top.abs() < 0.5 && width.abs() < 0.5 {
-        return false;
-    }
-    // 过滤 Chromium 空输入框 (<input>/<textarea>) 或全选地址栏返回整框宽度的假光标，
-    // 防止误充当 1px 光标从而污染行高与坐标基线。
-    if !use_right_edge && width > height.max(12.0) * 2.0 && width > 40.0 {
-        return false;
-    }
-    true
-}
-
-fn query_caret_point_from_range(
-    range: &IUIAutomationTextRange,
-    use_right_edge: bool,
-) -> Option<CaretRect> {
-    // SAFETY: `GetBoundingRectangles` 返回的 `SAFEARRAY` 交由 `OwnedSafeArray` 托管释放。
-    let raw_sa = unsafe { range.GetBoundingRectangles() }.ok()?;
-    let sa = OwnedSafeArray::from_raw(raw_sa);
-    let coords = sa.read_f64_vec().ok()?;
-    if coords.len() < 4 {
-        return None;
-    }
-    let mut last_valid: Option<CaretRect> = None;
-    for chunk in coords.chunks_exact(4) {
-        let left = chunk[0] as f32;
-        let top = chunk[1] as f32;
-        let width = chunk[2] as f32;
-        let height = chunk[3] as f32;
-        if !is_valid_caret_sample(left, top, width, height, use_right_edge) {
-            continue;
-        }
-        last_valid = Some(CaretRect {
-            x: if use_right_edge {
-                left + width.max(0.0)
-            } else {
-                left
-            },
-            y: top,
-            line_height: height,
-        });
-    }
-    last_valid
-}
-
-
-fn win32_screen_caret(gi: &GUITHREADINFO) -> Option<(CaretRect, bool)> {
-    let hwnd_caret = gi.hwndCaret;
-    if hwnd_caret.0.is_null() {
-        return None;
-    }
-    let rc = gi.rcCaret;
-    let height = (rc.bottom - rc.top) as f32;
-    if height <= 1.0 || height > 240.0 {
-        return None;
-    }
-    let mut pt = POINT::default();
-    // SAFETY: 将控件客户区光标坐标转换为物理屏幕坐标。
-    if !unsafe { ClientToScreen(hwnd_caret, &mut pt) }.as_bool() {
-        return None;
-    }
-    // rcCaret 使用目标窗口的逻辑单位，客户区原点已由本进程转换到物理屏幕坐标。
-    // SAFETY: 仅读取光标所属窗口及其所在显示器的 DPI，查询失败时保持原单位。
-    let window_dpi = unsafe { GetDpiForWindow(hwnd_caret) };
-    let monitor = unsafe { MonitorFromWindow(hwnd_caret, MONITOR_DEFAULTTONEAREST) };
-    let (mut dpi_x, mut dpi_y) = (0, 0);
-    let scale = if window_dpi > 0
-        && unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_ok()
-        && dpi_x > 0
-    {
-        dpi_x as f32 / window_dpi as f32
-    } else {
-        1.0
-    };
-    let caret = CaretRect {
-        x: pt.x as f32 + (rc.left as f32 * scale).round(),
-        y: pt.y as f32 + (rc.top as f32 * scale).round(),
-        line_height: (height * scale).round(),
-    };
-    if caret.x == 0.0 && caret.y == 0.0 {
-        return None;
-    }
-    Some((caret, scale != 1.0))
-}
-
-#[inline]
-fn boxes_match(a: ScreenRect, b: ScreenRect) -> bool {
-    (a.left - b.left).abs() <= 4
-        && (a.top - b.top).abs() <= 4
-        && (a.right - b.right).abs() <= 4
-        && (a.bottom - b.bottom).abs() <= 4
-}
-
-/// 当目标软件不暴露任何标准光标坐标时，基于控件边界矩形与已输入步进状态估算当前插入点，
-/// 确保连击字符自左向右平滑排布（避免在同一点重叠导致被 `Animator` 冷却屏蔽）。
-pub(crate) fn estimate_caret_in_box(
-    box_rect: ScreenRect,
-    dpi: f32,
-    prev_estimate: Option<(ScreenRect, CaretRect)>,
-    value_char_len: Option<usize>,
-    top_inset_override: Option<f32>,
-) -> CaretRect {
-    let scale = dpi.clamp(0.75, 4.0);
-    let w = box_rect.width() as f32;
-    let h = box_rect.height() as f32;
-    let line_height = if h <= 68.0 * scale {
-        (h * 0.62).clamp(16.0 * scale, 34.0 * scale)
-    } else {
-        (20.0 * scale).clamp(16.0, 44.0)
-    };
-    let step_x = (line_height * 0.56).max(8.0);
-    let pad_x = (14.0 * scale).round().min((w * 0.12).max(4.0));
-    let pad_y = top_inset_override.unwrap_or_else(|| {
-        if h <= 68.0 * scale {
-            ((h - line_height) * 0.5).max(3.0)
-        } else {
-            (12.0 * scale).round()
-        }
-    });
-    let start_x = box_rect.left as f32 + pad_x + step_x;
-    let start_y = box_rect.top as f32 + pad_y;
-    let max_x = (box_rect.right as f32 - pad_x).max(start_x);
-
-    if let Some((prev_box, prev_c)) = prev_estimate {
-        if boxes_match(prev_box, box_rect) {
-            let next_x = prev_c.x + step_x;
-            if next_x <= max_x {
-                return CaretRect {
-                    x: next_x,
-                    y: prev_c.y,
-                    line_height,
-                };
-            }
-            if h >= line_height * 2.5 && prev_c.y + line_height * 2.2 <= box_rect.bottom as f32 {
-                return CaretRect {
-                    x: start_x,
-                    y: prev_c.y + line_height * 1.25,
-                    line_height,
-                };
-            }
-            return CaretRect {
-                x: start_x,
-                y: prev_c.y,
-                line_height,
-            };
-        }
-    }
-
-    let offset_chars = value_char_len.unwrap_or(0).saturating_sub(1) as f32;
-    let extra_x = (offset_chars * step_x).min((max_x - start_x).max(0.0));
-    CaretRect {
-        x: start_x + extra_x,
-        y: start_y,
-        line_height,
-    }
-}
-
-fn query_win32_client_screen_rect(hwnd: HWND) -> Option<ScreenRect> {
-    if hwnd.0.is_null() {
-        return None;
-    }
-    let mut client = RECT::default();
-    // SAFETY: 读取窗口客户区局部尺寸。
-    if !unsafe { GetClientRect(hwnd, &mut client) }.is_ok() {
-        return None;
-    }
-    let mut top_left = POINT {
-        x: client.left,
-        y: client.top,
-    };
-    let mut bot_right = POINT {
-        x: client.right,
-        y: client.bottom,
-    };
-    // SAFETY: 将客户区左上与右下点映射到物理屏幕坐标（天然避开标题栏）。
-    if !unsafe { ClientToScreen(hwnd, &mut top_left) }.as_bool()
-        || !unsafe { ClientToScreen(hwnd, &mut bot_right) }.as_bool()
-    {
-        return None;
-    }
-    let w = bot_right.x - top_left.x;
-    let h = bot_right.y - top_left.y;
-    if !(32..=4000).contains(&w) || !(14..=2400).contains(&h) {
-        return None;
-    }
-    Some(ScreenRect {
-        left: top_left.x,
-        top: top_left.y,
-        right: bot_right.x,
-        bottom: bot_right.y,
-    })
-}
-
-/// 当所有标准光标通道都返回空时，依次通过 UIA 焦点控件边界 / Win32 客户区矩形构建结构化位置兜底。
-fn locate_structural_fallback_caret(
-    focused_elem: Option<&IUIAutomationElement>,
-    fg_hwnd: HWND,
-    gui_info: Option<&GUITHREADINFO>,
-    prev_estimate: Option<(ScreenRect, CaretRect)>,
-    is_password: bool,
-) -> Option<(ScreenRect, CaretRect, &'static str)> {
-    if let Some(elem) = focused_elem {
-        if let Ok(ctrl_type) = unsafe { elem.CurrentControlType() } {
-            let allowed = ctrl_type == UIA_EditControlTypeId
-                || ctrl_type == UIA_DocumentControlTypeId
-                || ctrl_type == UIA_ComboBoxControlTypeId
-                || ctrl_type == UIA_CustomControlTypeId
-                || ctrl_type == UIA_PaneControlTypeId
-                || ctrl_type == UIA_GroupControlTypeId
-                || ctrl_type == UIA_WindowControlTypeId;
-            if allowed {
-                if let Ok(rect) = unsafe { elem.CurrentBoundingRectangle() } {
-                    let w = rect.right - rect.left;
-                    let h = rect.bottom - rect.top;
-                    if (32..=4000).contains(&w) && (14..=2400).contains(&h) {
-                        let screen_box = if ctrl_type == UIA_WindowControlTypeId {
-                            query_win32_client_screen_rect(fg_hwnd).unwrap_or(ScreenRect {
-                                left: rect.left,
-                                top: rect.top,
-                                right: rect.right,
-                                bottom: rect.bottom,
-                            })
-                        } else {
-                            ScreenRect {
-                                left: rect.left,
-                                top: rect.top,
-                                right: rect.right,
-                                bottom: rect.bottom,
-                            }
-                        };
-                        let dpi = query_dpi_scale_at_point(
-                            screen_box.left + 8,
-                            screen_box.top + 8,
-                        );
-                        let top_inset = if ctrl_type == UIA_WindowControlTypeId && screen_box.height() > 160 {
-                            Some(14.0 * dpi)
-                        } else {
-                            None
-                        };
-                        let value_len = if !is_password
-                            && prev_estimate
-                                .map(|(b, _)| !boxes_match(b, screen_box))
-                                .unwrap_or(true)
-                        {
-                            read_uia_value_len(elem)
-                        } else {
-                            None
-                        };
-                        let caret = estimate_caret_in_box(
-                            screen_box,
-                            dpi,
-                            prev_estimate,
-                            value_len,
-                            top_inset,
-                        );
-                        return Some((screen_box, caret, "uia_box"));
-                    }
-                }
-            }
-        }
-    }
-
-    let focus_hwnd = gui_info
-        .map(|gi| gi.hwndFocus)
-        .filter(|h| !h.0.is_null())
-        .unwrap_or(fg_hwnd);
-    let client_box = query_win32_client_screen_rect(focus_hwnd)
-        .or_else(|| query_win32_client_screen_rect(fg_hwnd))?;
-    let dpi = query_dpi_scale_at_point(client_box.left + 8, client_box.top + 8);
-    let caret = estimate_caret_in_box(client_box, dpi, prev_estimate, None, None);
-    Some((client_box, caret, "win32_client"))
-}
-
-fn read_uia_value_len(elem: &IUIAutomationElement) -> Option<usize> {
-    // SAFETY: 仅读取非密码控件 `ValuePattern` 文本长度用于横向定位偏移估算，绝不记录内容。
-    let vp = unsafe { elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }.ok()?;
-    let bstr = unsafe { vp.CurrentValue() }.ok()?;
-    Some(bstr.to_string().chars().count())
 }
 
 fn is_playground_focused(fg_tid: u32) -> bool {
@@ -3725,95 +2822,6 @@ fn check_is_password_field(
         }
     }
     false
-}
-
-pub(crate) fn classify_ime_mode(
-    primary_lang: usize,
-    open_status: Option<usize>,
-    conv_mode: Option<usize>,
-) -> ImeMode {
-    if !matches!(primary_lang, 0x04 | 0x11 | 0x12) {
-        return ImeMode::None;
-    }
-
-    if let Some(open) = open_status {
-        if open != 0 {
-            if let Some(conv) = conv_mode {
-                return if (conv & IME_CMODE_NATIVE_BIT) != 0 {
-                    ImeMode::CjkNative
-                } else {
-                    ImeMode::CjkEnglish
-                };
-            }
-            return ImeMode::CjkNative;
-        }
-    }
-
-    if let Some(conv) = conv_mode {
-        if (conv & IME_CMODE_NATIVE_BIT) != 0 {
-            return ImeMode::CjkNative;
-        }
-    }
-
-    ImeMode::CjkUnknown
-}
-
-fn query_window_message(hwnd: HWND, message: u32, wparam: WPARAM) -> Option<usize> {
-    let mut result: usize = 0;
-    // SAFETY: 只发送无指针的查询消息，限制等待时间以免阻塞定位线程。
-    let sent = unsafe {
-        SendMessageTimeoutW(
-            hwnd,
-            message,
-            wparam,
-            LPARAM(0),
-            SMTO_ABORTIFHUNG | SMTO_BLOCK,
-            15,
-            Some(&mut result),
-        )
-    };
-    if sent.0 != 0 {
-        Some(result)
-    } else {
-        None
-    }
-}
-
-fn detect_ime_mode(fg_hwnd: HWND, fg_tid: u32, gui_info: Option<&GUITHREADINFO>) -> ImeMode {
-    // SAFETY: 读取前景线程当前活动键盘布局句柄 `HKL`，无阻塞无副作用。
-    let hkl = unsafe { GetKeyboardLayout(fg_tid) };
-    let primary_lang = (hkl.0 as usize) & 0x03FF;
-    if !matches!(primary_lang, 0x04 | 0x11 | 0x12) {
-        return ImeMode::None;
-    }
-
-    let mut target_hwnds = [HWND::default(), fg_hwnd];
-    if let Some(gi) = gui_info {
-        target_hwnds[0] = gi.hwndFocus;
-    }
-
-    let mut ime_hwnd = HWND::default();
-    let mut prev_checked = HWND::default();
-    for hwnd in target_hwnds {
-        if hwnd.0.is_null() || hwnd == prev_checked {
-            continue;
-        }
-        prev_checked = hwnd;
-        // SAFETY: 查询窗口关联的默认 IME 窗口句柄。
-        let candidate = unsafe { ImmGetDefaultIMEWnd(hwnd) };
-        if !candidate.0.is_null() {
-            ime_hwnd = candidate;
-            break;
-        }
-    }
-
-    if ime_hwnd.0.is_null() {
-        return ImeMode::CjkUnknown;
-    }
-
-    let open_status = query_window_message(ime_hwnd, WM_IME_CONTROL, IMC_GETOPENSTATUS_WPARAM);
-    let conv_mode = query_window_message(ime_hwnd, WM_IME_CONTROL, IMC_GETCONVERSIONMODE_WPARAM);
-    classify_ime_mode(primary_lang, open_status, conv_mode)
 }
 
 fn query_dpi_scale_at_point(x: i32, y: i32) -> f32 {
@@ -4074,36 +3082,19 @@ mod tests {
             line_height: 20.0,
         };
 
-        assert!(!should_allow_strategy_c(true, true, false, Some(p), Some(same_x), false));
-        assert!(!should_allow_strategy_c(true, true, false, Some(p), Some(moved_left), false));
-        assert!(!should_allow_strategy_c(false, true, false, Some(p), Some(next_line), false));
-        assert!(!should_allow_strategy_c(true, true, true, Some(p), Some(next_line), false));
+        assert!(!should_allow_strategy_c(true, true, false, Some(p), Some(same_x)));
+        assert!(!should_allow_strategy_c(true, true, false, Some(p), Some(moved_left)));
+        assert!(!should_allow_strategy_c(false, true, false, Some(p), Some(next_line)));
+        assert!(!should_allow_strategy_c(true, true, true, Some(p), Some(next_line)));
         // 换行绝不再触发策略 C 兜底
-        assert!(!should_allow_strategy_c(true, true, false, Some(p), Some(next_line), false));
-        assert!(should_allow_strategy_c(true, true, false, None, Some(same_x), false));
-        // 无标准光标时，即使未启用鼠标位置兜底，只要具备焦点控件/客户区结构化矩形兜底也必须放行
-        assert!(should_allow_strategy_c_or_structural(
-            true,
-            true,
-            false,
-            Some(p),
-            None,
-            true,
-            false
-        ));
-        assert!(!should_allow_strategy_c_or_structural(
-            true,
-            true,
-            false,
-            Some(p),
-            None,
-            false,
-            false
-        ));
+        assert!(!should_allow_strategy_c(true, true, false, Some(p), Some(next_line)));
+        assert!(should_allow_strategy_c(true, true, false, None, Some(same_x)));
+        assert!(!should_allow_strategy_c(true, true, false, Some(p), None));
+        assert!(!should_allow_strategy_c(true, true, false, None, None));
     }
 
     #[test]
-    fn empty_box_selection_filter_and_structural_caret_progression() {
+    fn empty_box_selection_filter() {
         // Edge 空输入框整框选区与全选 URL 栏必须被过滤，1px 真光标与单字范围放行
         assert!(!is_valid_caret_sample(104.0, 375.0, 780.0, 70.0, false));
         assert!(!is_valid_caret_sample(224.0, 93.0, 242.0, 24.0, false));
@@ -4136,17 +3127,7 @@ mod tests {
             "选区替换输入首字时不应沿用旧选区屏障"
         );
 
-        // 结构化焦点框连续输入必须逐步向右推进，绝不原地重叠
-        let box_rect = ScreenRect {
-            left: 100,
-            top: 200,
-            right: 500,
-            bottom: 400,
-        };
-        let first = estimate_caret_in_box(box_rect, 1.0, None, None, None);
-        let second = estimate_caret_in_box(box_rect, 1.0, Some((box_rect, first)), None, None);
-        assert!(second.x > first.x + 6.0, "second={} <= first={}", second.x, first.x);
-        assert_eq!(second.y, first.y);
+
     }
 
     #[test]

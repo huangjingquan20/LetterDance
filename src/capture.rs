@@ -87,7 +87,13 @@ pub(crate) enum EntryFrame {
 }
 
 pub(crate) fn inspect_empty_entry(img: &RawBgraImage) -> EntryFrame {
-    if !img.is_valid() || img.width < 12 || img.height < 12 {
+    inspect_entry_changes(img, None)
+}
+
+/// 静态占位符在两帧中抵消，变化区域必须是单一连续的光标竖线。
+pub(crate) fn inspect_entry_changes(img: &RawBgraImage, before: Option<&RawBgraImage>) -> EntryFrame {
+    if before.is_some_and(|b| !b.is_valid() || b.width != img.width || b.height != img.height)
+        || !img.is_valid() || img.width < 12 || img.height < 12 {
         return EntryFrame::Other;
     }
     let bg = img.get_rgb(img.width - 1, 0);
@@ -95,7 +101,7 @@ pub(crate) fn inspect_empty_entry(img: &RawBgraImage) -> EntryFrame {
     let mut count = 0;
     for y in 0..img.height {
         for x in 0..img.width {
-            if color_distance(img.get_rgb(x, y), bg) < 24.0 {
+            if color_distance(img.get_rgb(x, y), before.map_or(bg, |b| b.get_rgb(x, y))) < 24.0 {
                 continue;
             }
             left = left.min(x);
@@ -557,21 +563,7 @@ pub fn diff_preedit_strip_from_buffers(
     extract_cell_inner(after, grab_origin, span_box, enable_bg_mask, true)
 }
 
-/// 空输入框 2D 入口区首字检测结果：包含提取出的首字单元格以及反推的首行光标基线。
-#[derive(Debug, Clone)]
-pub struct PreeditEntryMatch {
-    pub cell: CapturedCell,
-    pub anchor_x: f32,
-    pub line_top: f32,
-    pub est_line_height: f32,
-}
-
-/// 专用于「空输入框首次输入拼音且系统尚未给出光标坐标（如微信 Qt 6 空对话框）」的 2D 前后帧像素 Diff：
-/// 1. 主路径：在 2D 入口区内找出 `after` 相对 `before` 新出现的前景墨迹（天然忽略消失的占位符与闪灭光标），
-///    剔除孤立闪烁光标条后定位紧致的新字母 2D 区域并反推首行光标基线；
-/// 2. 竞态兜底（仅当主路径无差且 `allow_single_glyph_race_fallback == true`）：
-///    当首次切窗初始化 UIA 耗时导致 `before` 已包含首字母时，仅当入口区全部非光标前景紧凑在单字宽内
-///    （绝不误抓多字占位符如“输入消息”）才兜底提取该首字母。
+/// 仅在已知光标附近提取字形，不从字形反推插入点。
 pub fn diff_preedit_2d_entry_from_buffers(
     before: &RawBgraImage,
     after: &RawBgraImage,
@@ -580,7 +572,7 @@ pub fn diff_preedit_2d_entry_from_buffers(
     est_line_height_hint: f32,
     allow_single_glyph_race_fallback: bool,
     enable_bg_mask: bool,
-) -> Option<PreeditEntryMatch> {
+) -> Option<CapturedCell> {
     if before.width != after.width
         || before.height != after.height
         || inner_rel.left < 0
@@ -666,7 +658,7 @@ pub fn diff_preedit_2d_entry_from_buffers(
             .collect()
     };
 
-    let build_match = |sel_left: i32, sel_right: i32, y0: i32, y1: i32| -> Option<PreeditEntryMatch> {
+    let build_match = |sel_left: i32, sel_right: i32, y0: i32, y1: i32| -> Option<CapturedCell> {
         let glyph_h = (y1 - y0 + 1).max(6) as f32;
         let est_lh = est_hint.max(glyph_h * 1.35).clamp(16.0, 44.0);
         let line_top_rel = (y0 - (est_lh * 0.32).round() as i32).max(inner_rel.top);
@@ -679,16 +671,7 @@ pub fn diff_preedit_2d_entry_from_buffers(
             right: sel_right,
             bottom: line_bot_rel,
         };
-        let cell = extract_cell_inner(after, grab_origin, span_box, enable_bg_mask, true)?;
-        let anchor_x = cell.screen_rect.left as f32;
-        let line_top = (grab_origin.top + line_top_rel) as f32;
-        let est_line_height = (line_bot_rel - line_top_rel).max(16) as f32;
-        Some(PreeditEntryMatch {
-            cell,
-            anchor_x,
-            line_top,
-            est_line_height,
-        })
+        extract_cell_inner(after, grab_origin, span_box, enable_bg_mask, true)
     };
 
     // 1. 主路径：2D 前后帧差异提取
@@ -1681,10 +1664,9 @@ mod tests {
             &blank, &with_n, grab, inner, 20.0, false, true,
         )
         .unwrap();
-        assert_eq!(m_n.cell.screen_rect.left, 400 + 14);
-        assert_eq!(m_n.cell.screen_rect.right, 400 + 21);
-        assert_eq!(m_n.anchor_x, (400 + 14) as f32);
-        assert!(m_n.est_line_height >= 18.0);
+        assert_eq!(m_n.screen_rect.left, 400 + 14);
+        assert_eq!(m_n.screen_rect.right, 400 + 21);
+        assert!(m_n.screen_rect.height() >= 18);
 
         // 2. 空对话框首次输入窄字母 'l' at x=14..16, y=18..30（高度 12 < 20*0.82，不得被误判为光标）
         let mut with_l = blank.clone();
@@ -1696,8 +1678,8 @@ mod tests {
             &blank, &with_l, grab, inner, 20.0, false, true,
         )
         .unwrap();
-        assert_eq!(m_l.cell.screen_rect.left, 400 + 14);
-        assert_eq!(m_l.cell.screen_rect.right, 400 + 16);
+        assert_eq!(m_l.screen_rect.left, 400 + 14);
+        assert_eq!(m_l.screen_rect.right, 400 + 16);
 
         // 3. 原空框有浅灰多字占位符 "输入消息" at x=14..90，输入 'n' 后占位符消失、仅出现 'n'
         let mut with_placeholder = blank.clone();
@@ -1719,8 +1701,8 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(m_ph.cell.screen_rect.left, 400 + 14);
-        assert_eq!(m_ph.cell.screen_rect.right, 400 + 21);
+        assert_eq!(m_ph.screen_rect.left, 400 + 14);
+        assert_eq!(m_ph.screen_rect.right, 400 + 21);
 
         // 4. 纯闪烁光标闪亮或闪灭均返回 None
         let mut only_caret = blank.clone();
@@ -1741,8 +1723,8 @@ mod tests {
             &with_n, &with_n, grab, inner, 20.0, true, true,
         )
         .unwrap();
-        assert_eq!(m_race.cell.screen_rect.left, 400 + 14);
-        assert_eq!(m_race.cell.screen_rect.right, 400 + 21);
+        assert_eq!(m_race.screen_rect.left, 400 + 14);
+        assert_eq!(m_race.screen_rect.right, 400 + 21);
         assert!(diff_preedit_2d_entry_from_buffers(
             &with_placeholder,
             &with_placeholder,
@@ -1778,6 +1760,22 @@ mod bug_proofs {
                 img.data[i + 2] = v;
             }
         }
+    }
+
+    #[test]
+    fn only_blinking_bar_survives_static_placeholder() {
+        let mut off = solid(192, 42);
+        fill(&mut off, 5..145, 10..29, 125);
+        let mut on = off.clone();
+        fill(&mut on, 1..4, 5..33, 0);
+        assert!(matches!(inspect_empty_entry(&on), EntryFrame::Other));
+        for (a, b) in [(&off, &on), (&on, &off)] {
+            let EntryFrame::Caret(bar) = inspect_entry_changes(a, Some(b)) else { panic!() };
+            assert_eq!((bar.left, bar.top, bar.right, bar.bottom), (1, 5, 4, 33));
+        }
+        assert!(matches!(inspect_entry_changes(&off, Some(&off)), EntryFrame::Blank));
+        fill(&mut on, 10..20, 6..14, 0);
+        assert!(matches!(inspect_entry_changes(&on, Some(&off)), EntryFrame::Other));
     }
 
     #[test]
@@ -1820,7 +1818,7 @@ mod bug_proofs {
         let inner = ScreenRect { left: 3, top: 3, right: 77, bottom: 39 };
         let m = diff_preedit_2d_entry_from_buffers(&blank, &frame, grab, inner, 20.0, true, true);
         assert_eq!(
-            m.map(|m| (m.cell.screen_rect.left, m.cell.screen_rect.right)),
+            m.map(|m| (m.screen_rect.left, m.screen_rect.right)),
             Some((10, 13))
         );
     }
