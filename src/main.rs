@@ -43,7 +43,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Shell::NIN_SELECT;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
-    DispatchMessageW, FindWindowW, GetMessageW, GetWindowThreadProcessId, IsChild,
+    DispatchMessageW, FindWindowW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, IsChild,
     IsDialogMessageW, MessageBoxW, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW,
     PostQuitMessage, RegisterClassExW, TranslateMessage, EVENT_SYSTEM_FOREGROUND, MB_ICONERROR,
     MB_OK, MSG, MSGFLT_ALLOW, PM_REMOVE, QS_ALLINPUT, WINEVENT_OUTOFCONTEXT,
@@ -95,6 +95,10 @@ unsafe extern "system" fn foreground_win_event_proc(
     id_event_thread: u32,
     _dwms_event_time: u32,
 ) {
+    notify_foreground(hwnd, id_event_thread);
+}
+
+fn notify_foreground(hwnd: HWND, id_event_thread: u32) {
     if hwnd.0.is_null() || id_event_thread == 0 {
         return;
     }
@@ -577,6 +581,12 @@ fn main() {
         )
     });
 
+    // 软件启动时已在前台的编辑框不会再触发前台切换事件。
+    // SAFETY: 仅读取前台窗口及所属线程，失效句柄由 notify_foreground 忽略。
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        notify_foreground(hwnd, GetWindowThreadProcessId(hwnd, None));
+    }
     let mut hook_handle = match InputHookHandle::start(key_tx, enabled_flag) {
         Ok(h) => h,
         Err(err) => {

@@ -42,7 +42,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetClientRect, GetCursorPos, GetGUIThreadInfo, GetWindowLongW, GetWindowRect,
+    GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, IsZoomed, PostMessageW, SendMessageTimeoutW, CHILDID_SELF,
     GUITHREADINFO, GWL_STYLE, OBJID_CARET, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_IME_CONTROL,
     WM_GETTEXTLENGTH, WS_CAPTION,
@@ -388,6 +388,18 @@ fn locator_thread_loop(
                         .map(|s| s.hwnd != first_ev.fg_hwnd)
                         .unwrap_or(true);
                     if should_seed {
+                        // 前台窗口通知可能早于 UIA 焦点切换。按键先到则立即处理，不能吞掉首键。
+                        if matches!(target_proc.as_deref(), Some("weixin.exe" | "notepad.exe")) {
+                            session = None;
+                            if let Ok(next) = key_rx.recv_timeout(Duration::from_millis(65)) {
+                                pending = Some(next);
+                                continue;
+                            }
+                            // SAFETY: 只读检查聚焦窗口是否仍然有效。
+                            if unsafe { GetForegroundWindow() } != fg_hwnd {
+                                continue;
+                            }
+                        }
                         let _ = refresh_session_baseline(
                             uia.as_ref(),
                             fg_hwnd,
@@ -803,13 +815,20 @@ fn refresh_session_baseline(
         (Vec::new(), false)
     };
 
-    let (prev_caret, prev_gui_caret) = locate_caret_rect(
+    let (mut prev_caret, prev_gui_caret) = locate_caret_rect(
         uia,
         focused_elem.as_ref(),
         fg_hwnd,
         gui_info.as_ref(),
     );
 
+    let mut empty_frame = None;
+    if !is_pwd && has_uia_text && prev_tail.is_empty() && prev_caret.is_none() {
+        if let Some((rect, img, caret)) = focused_elem.as_ref().and_then(chat_entry_frame) {
+            prev_caret = caret;
+            empty_frame = Some((rect, img));
+        }
+    }
     *session = Some(FocusSession {
         hwnd: fg_hwnd.0 as isize,
         prev_tail,
@@ -818,7 +837,7 @@ fn refresh_session_baseline(
         prev_gui_caret,
         composition_anchor_caret: None,
         preedit_visual_right: None,
-        last_preedit_strip: None,
+        last_preedit_strip: empty_frame,
         estimated_box_caret: None,
         updated_at: Instant::now(),
     });
@@ -1195,6 +1214,43 @@ fn try_empty_edit_entry_rect(elem: &IUIAutomationElement) -> Option<(ScreenRect,
     Some((grab_rect, inner_rel, est_line_height))
 }
 
+fn chat_entry_bounds(elem: &IUIAutomationElement) -> Option<ScreenRect> {
+    // SAFETY: 仅读取当前焦点控件的类型和物理坐标。
+    let class = unsafe { elem.CurrentClassName() }.ok()?;
+    if class.to_string() != "mmui::ChatInputField" {
+        return None;
+    }
+    let r = unsafe { elem.CurrentBoundingRectangle() }.ok()?;
+    if r.right - r.left < 40 || !(16..=160).contains(&(r.bottom - r.top)) {
+        return None;
+    }
+    Some(ScreenRect {
+        left: r.left,
+        top: r.top,
+        right: r.right.min(r.left + 192),
+        bottom: r.bottom,
+    })
+}
+
+fn chat_entry_frame(elem: &IUIAutomationElement) -> Option<(ScreenRect, RawBgraImage, Option<CaretRect>)> {
+    use crate::capture::{inspect_empty_entry, EntryFrame};
+    let rect = chat_entry_bounds(elem)?;
+    let img = capture_screen_bgra(rect)?;
+    let caret = match inspect_empty_entry(&img) {
+        EntryFrame::Other => return None,
+        EntryFrame::Blank => None,
+        EntryFrame::Caret(bar) => Some(CaretRect {
+            x: (rect.left + bar.left) as f32,
+            y: (rect.top + bar.top) as f32,
+            line_height: (bar.bottom - bar.top) as f32,
+        }),
+    };
+    if debug_log::is_enabled() {
+        debug_log::log_event("CARET", &format!("chat_entry={caret:?}"));
+    }
+    Some((rect, img, caret))
+}
+
 fn capture_preedit_baseline_for_session(
     uia: Option<&IUIAutomation>,
     fg_hwnd: HWND,
@@ -1254,6 +1310,33 @@ fn capture_preedit_baseline_for_session(
 
     if check_is_password_field(elem_ref, fg_hwnd, has_gui.then_some(&gui_info)) {
         return None;
+    }
+
+    // 首次按键到达定位线程时，微信可能已经画完首字。优先使用获得焦点时的空帧。
+    if let Some(rect) = elem_ref.and_then(chat_entry_bounds) {
+        if s.has_uia_text && s.prev_tail.is_empty() {
+            let cached = s.last_preedit_strip.as_ref().filter(|(r, _)| *r == rect);
+            let img = match cached {
+                Some((_, image)) => image.clone(),
+                None => capture_screen_bgra(rect)?,
+            };
+            let mut inner = ScreenRect { left: 0, top: 0, right: img.width, bottom: img.height };
+            if let Some(anchor) = cached.and(s.prev_caret) {
+                inner.top = (anchor.y as i32 - rect.top - 2).max(0);
+                inner.bottom = (anchor.y as i32 - rect.top + anchor.line_height as i32 + 2).min(img.height);
+                return Some(PreeditBaseline::LineStrip {
+                    anchor, grab_rect: rect, inner_rel: inner, before_img: img,
+                });
+            }
+            // 候选窗阴影会覆盖输入框下沿，仅在首行文字区域寻找第一个拼音字母。
+            let height = (img.height as f32 * 0.67).clamp(14.0, 48.0);
+            inner.bottom = (height * 1.18).round().min(img.height as f32) as i32;
+            return Some(PreeditBaseline::EmptyBoxEntry {
+                grab_rect: rect, inner_rel: inner,
+                est_line_height: height,
+                before_img: img,
+            });
+        }
     }
 
     let live_caret = if just_seeded {
@@ -1849,7 +1932,14 @@ fn try_build_overlay_command(
                                     prev_gui_caret: curr_gui_caret,
                                     composition_anchor_caret: new_anchor,
                                     preedit_visual_right: Some(cell_rect.right),
-                                    last_preedit_strip: Some((*grab_rect, after_img)),
+                                    last_preedit_strip: {
+                                        let (next, _) = compute_preedit_strip_rects(*anchor_c);
+                                        if next == *grab_rect {
+                                            Some((*grab_rect, after_img))
+                                        } else {
+                                            capture_screen_bgra(next).map(|img| (next, img))
+                                        }
+                                    },
                                     estimated_box_caret: None,
                                     updated_at: Instant::now(),
                                 });
@@ -3029,25 +3119,46 @@ pub(crate) fn diff_tail_chars_with_baseline(
     indices
 }
 
+fn caret_in_editor(c: CaretRect, bounds: ScreenRect) -> bool {
+    c.x >= bounds.left as f32 - 2.0
+        && c.x <= bounds.right as f32 + 2.0
+        && c.y < bounds.bottom as f32
+        && c.y + c.line_height > bounds.top as f32
+}
+
+fn rich_edit_bounds(info: &GUITHREADINFO) -> Option<ScreenRect> {
+    let mut class = [0u16; 64];
+    // SAFETY: 读取当前焦点子窗口的类名和物理屏幕边界。
+    let n = unsafe { GetClassNameW(info.hwndFocus, &mut class) };
+    if n <= 0 || !String::from_utf16_lossy(&class[..n as usize]).eq_ignore_ascii_case("RichEditD2DPT") {
+        return None;
+    }
+    let mut rect = Default::default();
+    unsafe { GetWindowRect(info.hwndFocus, &mut rect) }.ok()?;
+    Some(ScreenRect { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom })
+}
+
 fn locate_caret_rect(
     uia: Option<&IUIAutomation>,
     focused_elem: Option<&IUIAutomationElement>,
     fg_hwnd: HWND,
     gui_info: Option<&GUITHREADINFO>,
 ) -> (Option<CaretRect>, Option<CaretRect>) {
-    let native = gui_info.and_then(win32_screen_caret);
+    let bounds = gui_info.and_then(rich_edit_bounds);
+    let valid = |c: &CaretRect| bounds.map_or(true, |b| caret_in_editor(*c, b));
+    let native = gui_info.and_then(win32_screen_caret).filter(|(c, _)| valid(c));
     // 缩放旧式控件时，辅助功能可能返回未缩放的客户区偏移。
     if let Some((caret, true)) = native {
         return (Some(caret), Some(caret));
     }
     let gui_caret = native.map(|(caret, _)| caret);
     // 1. 优先 MSAA `OBJID_CARET`（Edge / Chrome / Electron 网页输入框与 Omnibox 极速精确命中）
-    if let Some(rect) = try_msaa_objid_caret(fg_hwnd, gui_info) {
+    if let Some(rect) = try_msaa_objid_caret(fg_hwnd, gui_info).filter(valid) {
         return (Some(rect), gui_caret);
     }
     // 2. 次选 UIA TextPattern2::GetCaretRange / TextPattern::GetSelection
     if let Some(elem) = focused_elem {
-        if let Some(rect) = try_uia_caret_only(uia, elem) {
+        if let Some(rect) = try_uia_caret_only(uia, elem).filter(valid) {
             return (Some(rect), gui_caret);
         }
     }
@@ -3727,6 +3838,16 @@ fn rgb_u8_to_f32(c: (u8, u8, u8)) -> (f32, f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rich_edit_rejects_stale_caret_outside_document() {
+        let bounds = ScreenRect { left: -900, top: 150, right: -120, bottom: 600 };
+        let c = CaretRect { x: -800.0, y: 140.0, line_height: 28.0 };
+        assert!(caret_in_editor(c, bounds));
+        assert!(!caret_in_editor(CaretRect { x: 20.0, ..c }, bounds));
+        assert!(!caret_in_editor(CaretRect { y: 120.0, ..c }, bounds));
+        assert!(!caret_in_editor(CaretRect { y: 600.0, ..c }, bounds));
+    }
 
     #[test]
     fn diff_tail_handles_append_ime_and_sliding_window() {

@@ -79,6 +79,47 @@ impl RawBgraImage {
     }
 }
 
+/// 仅用于已确认空白的聊天框。空帧可以用于差分，只有单一实心竖条才提供坐标。
+pub(crate) enum EntryFrame {
+    Blank,
+    Caret(ScreenRect),
+    Other,
+}
+
+pub(crate) fn inspect_empty_entry(img: &RawBgraImage) -> EntryFrame {
+    if !img.is_valid() || img.width < 12 || img.height < 12 {
+        return EntryFrame::Other;
+    }
+    let bg = img.get_rgb(img.width - 1, 0);
+    let (mut left, mut top, mut right, mut bottom) = (img.width, img.height, 0, 0);
+    let mut count = 0;
+    for y in 0..img.height {
+        for x in 0..img.width {
+            if color_distance(img.get_rgb(x, y), bg) < 24.0 {
+                continue;
+            }
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x + 1);
+            bottom = bottom.max(y + 1);
+            count += 1;
+            if right - left > 4 {
+                return EntryFrame::Other;
+            }
+        }
+    }
+    if count == 0 {
+        return EntryFrame::Blank;
+    }
+    let height = bottom - top;
+    if height < 10 || height * 2 < img.height || left > height
+        || count != height * (right - left)
+    {
+        return EntryFrame::Other;
+    }
+    EntryFrame::Caret(ScreenRect { left, top, right, bottom })
+}
+
 /// 从物理屏幕截取指定矩形区域（`SRCCOPY` 不带 `CAPTUREBLT`，自动忽略自身 `WS_EX_LAYERED` 浮层）。
 pub fn capture_screen_bgra(rect: ScreenRect) -> Option<RawBgraImage> {
     let w = rect.right - rect.left;
@@ -1737,6 +1778,19 @@ mod bug_proofs {
                 img.data[i + 2] = v;
             }
         }
+    }
+
+    #[test]
+    fn chat_entry_distinguishes_blink_from_glyphs() {
+        let mut img = solid(145, 42);
+        assert!(matches!(inspect_empty_entry(&img), EntryFrame::Blank));
+        fill(&mut img, 1..4, 5..33, 0);
+        let EntryFrame::Caret(r) = inspect_empty_entry(&img) else { panic!() };
+        assert_eq!((r.left, r.top, r.right, r.bottom), (1, 5, 4, 33));
+        fill(&mut img, 1..4, 9..12, 255);
+        assert!(matches!(inspect_empty_entry(&img), EntryFrame::Other));
+        fill(&mut img, 6..14, 16..28, 0);
+        assert!(matches!(inspect_empty_entry(&img), EntryFrame::Other));
     }
 
     /// BUG-04：HiDPI（150%~300%）下光标宽 3px，微信拼音行带 Diff 把光标闪亮当成新拼音字母上浮。
