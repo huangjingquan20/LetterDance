@@ -10,6 +10,8 @@ mod geometry;
 mod overlay;
 mod settings;
 mod tray;
+mod visual_diff;
+mod visual_fallback;
 mod x11;
 
 use std::io::Write;
@@ -262,8 +264,11 @@ fn run_app(debug: bool) -> Result<(), BoxError> {
     let (tx, rx) = unbounded::<Msg>();
     let shared = Shared::new(Config::config_path(), tx.clone(), debug);
     spawn_signal_thread(tx)?;
-    x11::spawn_input_thread(shared.clone())?;
-    atspi::spawn(shared.clone())?;
+    let claims = visual_fallback::Claims::default();
+    let (key_tx, key_rx) = crossbeam_channel::bounded(64);
+    x11::spawn_input_thread(shared.clone(), key_tx)?;
+    atspi::spawn(shared.clone(), claims.clone())?;
+    visual_fallback::spawn(shared.clone(), claims, key_rx)?;
     // 没有托盘宿主（如原版 GNOME）时仍可用快捷键与配置文件控制。
     let tray = match tray::spawn(shared.clone()) {
         Ok(handle) => Some(handle),

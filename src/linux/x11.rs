@@ -2,14 +2,18 @@
 
 use std::time::{Duration, Instant};
 
+use crossbeam_channel::Sender;
 use x11rb::connection::Connection;
+use x11rb::protocol::composite::{self, ConnectionExt as _};
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
-    AtomEnum, ConnectionExt as _, GrabMode, ImageFormat, ImageOrder, Mapping, ModMask,
+    AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, GrabMode, ImageFormat,
+    ImageOrder, Mapping, ModMask,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
+use super::visual_fallback::{Key, KeyKind};
 use super::{BoxError, Msg, Shared};
 use crate::capture::{RawBgraImage, ScreenRect};
 
@@ -78,6 +82,41 @@ fn control_codes(conn: &RustConnection) -> Result<Vec<u8>, BoxError> {
     keycodes(conn, &KEYSYM_CONTROL)
 }
 
+/// Alt / Super：按住时的按键是快捷键，不是打字。
+const KEYSYM_COMMAND: [u32; 4] = [0xffe9, 0xffea, 0xffeb, 0xffec];
+
+/// 按 keysym 归类；只区分用途，不保留键值。`None` 为修饰键等无关按键。
+fn key_kind(sym: u32) -> Option<KeyKind> {
+    match sym {
+        0x20 | 0x30..=0x39 | 0xffb0..=0xffb9 => Some(KeyKind::Commit),
+        0x21..=0x7e | 0xa0..=0xff | 0x100..=0x20ff | 0x0100_0000..=0x0110_ffff => {
+            Some(KeyKind::Char)
+        }
+        // 小键盘运算符。
+        0xffaa..=0xffaf => Some(KeyKind::Char),
+        // BackSpace Tab Return Escape、导航键、小键盘回车、Delete。
+        0xff08 | 0xff09 | 0xff0d | 0xff1b | 0xff50..=0xff58 | 0xff8d | 0xffff => {
+            Some(KeyKind::Edit)
+        }
+        _ => None,
+    }
+}
+
+/// 键码 -> 类别。
+fn key_table(conn: &RustConnection) -> Result<[Option<KeyKind>; 256], BoxError> {
+    let setup = conn.setup();
+    let (min, max) = (setup.min_keycode, setup.max_keycode);
+    let map = conn.get_keyboard_mapping(min, max - min + 1)?.reply()?;
+    let per = usize::from(map.keysyms_per_keycode).max(1);
+    let mut table = [None; 256];
+    for (i, syms) in map.keysyms.chunks(per).enumerate() {
+        if let Some(slot) = table.get_mut(usize::from(min) + i) {
+            *slot = syms.first().and_then(|&s| key_kind(s));
+        }
+    }
+    Ok(table)
+}
+
 /// （重新）注册 Ctrl+Alt+Shift+K，返回 K 的键码。
 fn grab_hotkey(conn: &RustConnection, root: u32) -> Result<Option<u8>, BoxError> {
     let hotkey = keycodes(conn, &[KEYSYM_K])?.first().copied();
@@ -140,7 +179,7 @@ impl HeldControls {
 ///
 /// 两者必须用不同的 X 连接：Xorg 在快捷键抓取生效期间不会向持有抓取的客户端投递
 /// 原始事件，同一连接会漏掉 Ctrl 的松开。
-pub(super) fn spawn_input_thread(shared: Shared) -> Result<(), BoxError> {
+pub(super) fn spawn_input_thread(shared: Shared, keys: Sender<Key>) -> Result<(), BoxError> {
     spawn_hotkey_thread(shared.clone())?;
 
     let (conn, screen) = x11rb::connect(None)?;
@@ -156,24 +195,49 @@ pub(super) fn spawn_input_thread(shared: Shared) -> Result<(), BoxError> {
     )?
     .check()?;
     let mut controls = control_codes(&conn)?;
+    let mut commands = keycodes(&conn, &KEYSYM_COMMAND)?;
+    let mut table = key_table(&conn)?;
 
     std::thread::Builder::new()
         .name("x11-input".into())
         .spawn(move || {
             let mut held = HeldControls::default();
+            let mut command = HeldControls::default();
             loop {
                 match conn.wait_for_event() {
                     Ok(Event::XinputRawKeyPress(ev)) => {
                         if controls.iter().any(|&c| u32::from(c) == ev.detail) {
                             held.press(ev.detail, Instant::now());
-                        } else {
+                        } else if commands.iter().any(|&c| u32::from(c) == ev.detail) {
+                            command.press(ev.detail, Instant::now());
                             shared.mark_key(held.any(Instant::now()));
+                        } else {
+                            let now = Instant::now();
+                            let ctrl = held.any(now);
+                            shared.mark_key(ctrl);
+                            if let Some(&Some(kind)) = table.get(ev.detail as usize) {
+                                let kind = if ctrl || command.any(now) {
+                                    KeyKind::Edit
+                                } else {
+                                    kind
+                                };
+                                let _ = keys.try_send(Key { at: now, kind });
+                            }
                         }
                     }
-                    Ok(Event::XinputRawKeyRelease(ev)) => held.release(ev.detail),
+                    Ok(Event::XinputRawKeyRelease(ev)) => {
+                        held.release(ev.detail);
+                        command.release(ev.detail);
+                    }
                     Ok(Event::MappingNotify(ev)) if ev.request != Mapping::POINTER => {
                         if let Ok(next) = control_codes(&conn) {
                             controls = next;
+                        }
+                        if let Ok(next) = keycodes(&conn, &KEYSYM_COMMAND) {
+                            commands = next;
+                        }
+                        if let Ok(next) = key_table(&conn) {
+                            table = next;
                         }
                     }
                     Ok(_) => {}
@@ -212,7 +276,18 @@ fn spawn_hotkey_thread(shared: Shared) -> Result<(), BoxError> {
     Ok(())
 }
 
+/// 焦点顶层窗口（客户区）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Window {
+    pub id: u32,
+    pub rect: ScreenRect,
+    pub pid: Option<u32>,
+}
+
 pub(super) struct Screen {
+    /// 当前被本连接自动重定向的窗口。
+    redirected: std::cell::Cell<u32>,
+    net_wm_pid: u32,
     conn: RustConnection,
     root: u32,
     net_active_window: u32,
@@ -230,7 +305,14 @@ impl Screen {
         let net_active_window = atom("_NET_ACTIVE_WINDOW")?;
         let net_wm_state = atom("_NET_WM_STATE")?;
         let net_wm_state_fullscreen = atom("_NET_WM_STATE_FULLSCREEN")?;
+        let net_wm_pid = atom("_NET_WM_PID")?;
+        // Composite 缺失时仍可工作（截图可能含遮挡窗口）。
+        if let Ok(cookie) = conn.composite_query_version(0, 4) {
+            let _ = cookie.reply();
+        }
         Ok(Self {
+            redirected: std::cell::Cell::new(x11rb::NONE),
+            net_wm_pid,
             conn,
             root,
             net_active_window,
@@ -310,6 +392,144 @@ impl Screen {
             i32::from(size.width),
             i32::from(size.height),
         ))
+    }
+
+    /// 活动窗口；没有窗口管理器时取输入焦点所在的顶层窗口。
+    pub fn focused_window(&self) -> Option<Window> {
+        let id = match self.active_window() {
+            Some(id) => id,
+            None => self.input_focus_toplevel()?,
+        };
+        let size = self.conn.get_geometry(id).ok()?.reply().ok()?;
+        let origin = self
+            .conn
+            .translate_coordinates(id, self.root, 0, 0)
+            .ok()?
+            .reply()
+            .ok()?;
+        let (x, y) = (i32::from(origin.dst_x), i32::from(origin.dst_y));
+        Some(Window {
+            id,
+            rect: ScreenRect {
+                left: x,
+                top: y,
+                right: x + i32::from(size.width),
+                bottom: y + i32::from(size.height),
+            },
+            pid: self
+                .conn
+                .get_property(false, id, self.net_wm_pid, AtomEnum::CARDINAL, 0, 1)
+                .ok()?
+                .reply()
+                .ok()?
+                .value32()
+                .and_then(|mut v| v.next()),
+        })
+    }
+
+    fn input_focus_toplevel(&self) -> Option<u32> {
+        let mut id = self.conn.get_input_focus().ok()?.reply().ok()?.focus;
+        // 0 = None，1 = PointerRoot。
+        for _ in 0..32 {
+            if id <= 1 || id == self.root {
+                return None;
+            }
+            let tree = self.conn.query_tree(id).ok()?.reply().ok()?;
+            if tree.parent == self.root {
+                return Some(id);
+            }
+            id = tree.parent;
+        }
+        None
+    }
+
+    /// 小写的 WM_CLASS / 进程名 / 可执行文件名，用于黑名单。
+    pub fn window_names(&self, window: &Window) -> Vec<String> {
+        let mut names = Vec::new();
+        if let Some(reply) = self
+            .conn
+            .get_property(
+                false,
+                window.id,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                0,
+                64,
+            )
+            .ok()
+            .and_then(|c| c.reply().ok())
+        {
+            names.extend(
+                reply
+                    .value
+                    .split(|&b| b == 0)
+                    .map(|s| String::from_utf8_lossy(s).into_owned()),
+            );
+        }
+        if let Some(pid) = window.pid {
+            names.extend(std::fs::read_to_string(format!("/proc/{pid}/comm")).ok());
+            if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+                names.extend(exe.file_name().map(|n| n.to_string_lossy().into_owned()));
+            }
+        }
+        for n in &mut names {
+            *n = n.trim().to_lowercase();
+        }
+        names.retain(|n| !n.is_empty());
+        names
+    }
+
+    /// 读取窗口自身内容（屏幕坐标 `area` 须在窗口内）；超出屏幕的部分会裁掉后补零。
+    pub fn capture_window(&self, window: &Window, area: ScreenRect) -> Option<RawBgraImage> {
+        // X 资源号会被新客户端复用：靠 DestroyNotify 让缓存失效。
+        while let Ok(Some(event)) = self.conn.poll_for_event() {
+            if matches!(event, Event::DestroyNotify(ev) if ev.window == self.redirected.get()) {
+                self.redirected.set(x11rb::NONE);
+            }
+        }
+        if self.redirected.get() != window.id {
+            if let Ok(c) = self.conn.change_window_attributes(
+                window.id,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
+            ) {
+                c.ignore_error();
+            }
+            let old = self.redirected.replace(window.id);
+            if old != x11rb::NONE {
+                if let Ok(c) = self
+                    .conn
+                    .composite_unredirect_window(old, composite::Redirect::AUTOMATIC)
+                {
+                    c.ignore_error();
+                }
+            }
+            if let Ok(c) = self
+                .conn
+                .composite_redirect_window(window.id, composite::Redirect::AUTOMATIC)
+            {
+                c.ignore_error();
+            }
+        }
+        let (w, h) = (area.right - area.left, area.bottom - area.top);
+        let reply = self
+            .conn
+            .get_image(
+                ImageFormat::Z_PIXMAP,
+                window.id,
+                i16::try_from(area.left - window.rect.left).ok()?,
+                i16::try_from(area.top - window.rect.top).ok()?,
+                u16::try_from(w).ok()?,
+                u16::try_from(h).ok()?,
+                !0,
+            )
+            .ok()?
+            .reply()
+            .ok()?;
+        (reply.data.len() >= (w * h * 4) as usize).then_some(RawBgraImage {
+            width: w,
+            height: h,
+            data: reply.data,
+        })
     }
 
     pub fn active_window_is_fullscreen(&self) -> bool {

@@ -14,6 +14,7 @@ use zbus::message::Type;
 use zbus::zvariant::{self, DynamicType, OwnedObjectPath, OwnedValue, Value};
 use zbus::MatchRule;
 
+use super::visual_fallback::Claims;
 use super::{geometry, x11, BoxError, Msg, Shared};
 use crate::capture::{extract_cell_from_buffer, ScreenRect};
 use crate::config::Config;
@@ -75,6 +76,7 @@ pub(super) fn probe() -> Result<String, String> {
 }
 
 struct TextInsert {
+    pid: Option<u32>,
     sender: String,
     path: OwnedObjectPath,
     offset: i32,
@@ -83,7 +85,64 @@ struct TextInsert {
     generation: u64,
 }
 
-pub(super) fn spawn(shared: Shared) -> Result<(), BoxError> {
+fn sender_pid(conn: &Connection, sender: &str) -> Option<u32> {
+    conn.call_method(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        Some("org.freedesktop.DBus"),
+        "GetConnectionUnixProcessID",
+        &(sender,),
+    )
+    .ok()?
+    .body()
+    .deserialize()
+    .ok()
+}
+
+/// 焦点事件：记录该进程当前焦点是否是密码框，视觉兜底据此让位。
+fn watch_focus(conn: Connection, claims: Claims) -> Result<(), BoxError> {
+    let rule = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .interface(IF_EVENT)?
+        .member("StateChanged")?
+        .arg(0, "focused")?
+        .build();
+    let signals = MessageIterator::for_match_rule(rule, &conn, Some(256))?;
+    std::thread::Builder::new()
+        .name("atspi-focus".into())
+        .spawn(move || {
+            for message in signals {
+                let Ok(message) = message else { break };
+                let header = message.header();
+                let (Some(sender), Some(path)) = (header.sender(), header.path()) else {
+                    continue;
+                };
+                let body = message.body();
+                let Ok(fields) = body.deserialize::<zvariant::Structure<'_>>() else {
+                    continue;
+                };
+                let [_, Value::I32(1), ..] = fields.fields() else {
+                    continue;
+                };
+                let role: Option<u32> = conn
+                    .call_method(
+                        Some(sender.as_str()),
+                        path.as_str(),
+                        Some(IF_ACCESSIBLE),
+                        "GetRole",
+                        &(),
+                    )
+                    .ok()
+                    .and_then(|m| m.body().deserialize().ok());
+                if let (Some(role), Some(pid)) = (role, sender_pid(&conn, sender.as_str())) {
+                    claims.set_secure(pid, role == ROLE_PASSWORD_TEXT);
+                }
+            }
+        })?;
+    Ok(())
+}
+
+pub(super) fn spawn(shared: Shared, claims: Claims) -> Result<(), BoxError> {
     let conn = a11y_connection_with_retry()
         .map_err(|e| format!("无法连接无障碍总线（请安装 at-spi2-core）: {e}"))?;
     let screen = x11::Screen::new()?;
@@ -100,12 +159,17 @@ pub(super) fn spawn(shared: Shared) -> Result<(), BoxError> {
         "org.a11y.atspi.Registry",
     )?;
     registry.call::<_, _, ()>("RegisterEvent", &("object:text-changed",))?;
+    registry.call::<_, _, ()>("RegisterEvent", &("object:state-changed:focused",))?;
+    watch_focus(conn.clone(), claims.clone())?;
 
     let (tx, rx) = crossbeam_channel::bounded::<TextInsert>(QUEUE);
     let reader = shared.clone();
+    let reader_claims = claims.clone();
+    let reader_conn = conn.clone();
     std::thread::Builder::new()
         .name("atspi-read".into())
         .spawn(move || {
+            let mut pids: HashMap<String, Option<u32>> = HashMap::new();
             for message in signals {
                 let Ok(message) = message else { break };
                 let header = message.header();
@@ -122,6 +186,16 @@ pub(super) fn spawn(shared: Shared) -> Result<(), BoxError> {
                 else {
                     continue;
                 };
+                if pids.len() >= APP_CACHE && !pids.contains_key(sender.as_str()) {
+                    pids.clear();
+                }
+                let pid = *pids
+                    .entry(sender.to_string())
+                    .or_insert_with(|| sender_pid(&reader_conn, sender.as_str()));
+                // 程序输出（非按键触发）不认领，避免后台刷新屏蔽视觉兜底。
+                if let Some(pid) = pid.filter(|_| reader.key_within(KEY_GATE)) {
+                    reader_claims.event(pid, Instant::now());
+                }
                 if kind.as_str().starts_with("delete") {
                     if reader.key_within(KEY_GATE) {
                         // 代次递增：删除之前排队、尚未定位完的插入一律作废。
@@ -152,13 +226,18 @@ pub(super) fn spawn(shared: Shared) -> Result<(), BoxError> {
                     ));
                     continue;
                 }
-                let count = text.chars().take(geometry::MAX_INSERT_CHARS + 1).count();
+                let count = text
+                    .trim_end_matches('\n')
+                    .chars()
+                    .take(geometry::MAX_INSERT_CHARS + 1)
+                    .count();
                 if count == 0 || count > geometry::MAX_INSERT_CHARS || *offset < 0 {
                     reader.log(format_args!("skip: bulk insert ignored"));
                     continue;
                 }
                 reader.log(format_args!("rx "));
                 let insert = TextInsert {
+                    pid,
                     sender: sender.to_string(),
                     path: path.to_owned().into(),
                     offset: *offset,
@@ -181,6 +260,7 @@ pub(super) fn spawn(shared: Shared) -> Result<(), BoxError> {
                 conn,
                 screen,
                 shared,
+                claims,
                 apps: HashMap::new(),
             };
             for insert in rx {
@@ -202,6 +282,7 @@ struct Locator {
     conn: Connection,
     screen: x11::Screen,
     shared: Shared,
+    claims: Claims,
     apps: HashMap<String, AppInfo>,
 }
 
@@ -332,7 +413,14 @@ impl Locator {
         }
         let (dest, path) = (insert.sender.as_str(), insert.path.as_str());
         let role: u32 = self.call(dest, path, IF_ACCESSIBLE, "GetRole", &())?;
-        if role == ROLE_PASSWORD_TEXT || geometry::looks_masked(&insert.text) {
+        let secure = role == ROLE_PASSWORD_TEXT || geometry::looks_masked(&insert.text);
+        if let Some(pid) = insert.pid {
+            self.claims.set_secure(pid, secure);
+            if self.claims.already_drawn(pid, insert.received) {
+                return Err("already animated visually".into());
+            }
+        }
+        if secure {
             return Err("password field".into());
         }
         let states: Vec<u32> = self.call(dest, path, IF_ACCESSIBLE, "GetState", &())?;
@@ -350,7 +438,9 @@ impl Locator {
         }
         // 键入的文字末尾紧挨光标；离光标很远的插入是程序输出（终端回显、聊天消息等）。
         let count = insert.text.chars().count() as i32;
-        let end = insert.offset.saturating_add(count);
+        // VTE 在空屏上的首个字符会连同补齐整屏的换行一起上报，计算光标位置时去掉。
+        let typed = insert.text.trim_end_matches('\n').chars().count() as i32;
+        let end = insert.offset.saturating_add(typed);
         if let Ok(caret) = self
             .property(dest, path, IF_TEXT, "CaretOffset")
             .and_then(|v| i32::try_from(v).map_err(|e| e.to_string()))
@@ -389,7 +479,14 @@ impl Locator {
         loop {
             let mut missed = Vec::new();
             for &(offset, ch) in &pending {
-                match self.locate(insert, &cfg, offset, scale, screen_size)? {
+                let located = self.locate(insert, &cfg, offset, scale, screen_size);
+                if let (Err(err), Some(pid)) = (&located, insert.pid) {
+                    // GTK4：GetCharacterExtents 返回 NotSupported。
+                    if err.starts_with("GetCharacterExtents") {
+                        self.claims.need_visual(pid, Instant::now());
+                    }
+                }
+                match located? {
                     Some(event) => events.push(event),
                     None => missed.push((offset, ch)),
                 }
@@ -401,7 +498,14 @@ impl Locator {
             std::thread::sleep(PAINT_RETRY);
         }
         if events.is_empty() {
+            // 有些控件返回空矩形而不是报错，同样交给视觉兜底。
+            if let Some(pid) = insert.pid {
+                self.claims.need_visual(pid, Instant::now());
+            }
             return Err("nothing visible to animate".into());
+        }
+        if let Some(pid) = insert.pid {
+            self.claims.has_geometry(pid);
         }
         events.sort_by_key(|e| (e.screen_rect.top, e.screen_rect.left));
         self.shared.log(format_args!(
@@ -413,7 +517,7 @@ impl Locator {
         ));
         let _ = self.shared.tx.send(Msg::Spawn {
             events,
-            is_ime_commit: count > 1,
+            is_ime_commit: typed > 1,
             generation: insert.generation,
         });
         Ok(())
@@ -501,7 +605,7 @@ impl Locator {
 }
 
 /// 黑名单条目可写 `keepassxc` 或 Windows 风格的 `keepassxc.exe`，不区分大小写。
-fn blacklisted<'a>(cfg: &Config, names: &'a [String]) -> Option<&'a str> {
+pub(super) fn blacklisted<'a>(cfg: &Config, names: &'a [String]) -> Option<&'a str> {
     names
         .iter()
         .find(|n| cfg.is_process_blacklisted(n) || cfg.is_process_blacklisted(&format!("{n}.exe")))
