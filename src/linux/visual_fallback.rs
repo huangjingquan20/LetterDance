@@ -401,11 +401,8 @@ impl Engine {
         let claimed = window
             .pid
             .is_some_and(|p| self.claims.blocks(p, key.at, Instant::now()));
-        let preedit_only = claimed
-            || (!commit
-                && window
-                    .pid
-                    .is_some_and(|p| self.claims.composing(p, key.at)));
+        let preedit_only =
+            claimed || (!commit && window.pid.is_some_and(|p| self.claims.composing(p, key.at)));
         // 关闭拼音显示时，无障碍程序一律不看画面：无论空闲多久都不会画出预编辑。
         let show_pinyin = self.shared.config().ime_show_pinyin;
         if (claimed && (commit || !show_pinyin))
@@ -461,11 +458,8 @@ impl Engine {
         let show_pinyin = self.shared.config().ime_show_pinyin;
         if self.claims.is_secure(window.pid, window.id)
             || (!show_pinyin && window.pid.is_some_and(|p| self.claims.speaks(p)))
-            || super::atspi::blacklisted(
-                &self.shared.config(),
-                &self.screen.window_names(&window),
-            )
-            .is_some()
+            || super::atspi::blacklisted(&self.shared.config(), &self.screen.window_names(&window))
+                .is_some()
         {
             self.baseline = None;
             return;

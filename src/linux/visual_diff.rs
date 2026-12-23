@@ -1006,7 +1006,14 @@ pub(super) mod tests {
         }
         fill(&mut b, LIGHT.fg, 49, 24, 2, 9);
         fill(&mut b, LIGHT.fg, 48, 35, 4, 1);
-        let f = found(find_typed(&a, &b, Request { preedit: true, ..req() }));
+        let f = found(find_typed(
+            &a,
+            &b,
+            Request {
+                preedit: true,
+                ..req()
+            },
+        ));
         assert!(f.preedit);
     }
 }
