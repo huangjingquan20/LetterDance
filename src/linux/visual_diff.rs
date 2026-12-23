@@ -640,7 +640,7 @@ fn without_red_marks(
         return None;
     }
     // BGRA。
-    let red = |p: &[u8]| i32::from(p[2]) - i32::from(p[0].max(p[1])) > 40;
+    let red = |p: &[u8]| i32::from(p[2]) - i32::from(p[0].max(p[1])) > 20;
     let copy = |i: &RawBgraImage| RawBgraImage {
         width: i.width,
         height: i.height,
@@ -1071,6 +1071,8 @@ pub(super) mod tests {
         // BGRA 红色波浪线只在按键前存在。
         for x in 40..136 {
             fill(&mut a, [0, 0, 230], x, 34 + (x / 2) % 2, 1, 1);
+            // 抗锯齿的浅粉色边缘。
+            fill(&mut a, [225, 225, 255], x, 36 + (x / 2) % 2, 1, 1);
         }
         cursor(&mut a, LIGHT, CursorShape::Bar, 136);
         letter(&mut b, LIGHT, 136);
