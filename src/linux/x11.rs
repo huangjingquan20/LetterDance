@@ -86,6 +86,15 @@ fn control_codes(conn: &RustConnection) -> Result<Vec<u8>, BoxError> {
 const KEYSYM_COMMAND: [u32; 4] = [0xffe9, 0xffea, 0xffeb, 0xffec];
 
 /// 按 keysym 归类；只区分用途，不保留键值。`None` 为修饰键等无关按键。
+/// 某个键码的基础 keysym（不含 Shift 层）。
+fn keysym_of(conn: &RustConnection, code: u8) -> u32 {
+    conn.get_keyboard_mapping(code, 1)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .and_then(|m| m.keysyms.first().copied())
+        .unwrap_or(0)
+}
+
 fn key_kind(sym: u32) -> Option<KeyKind> {
     match sym {
         0x20 | 0x30..=0x39 | 0xffb0..=0xffb9 => Some(KeyKind::Commit),
@@ -211,10 +220,13 @@ pub(super) fn spawn_input_thread(shared: Shared, keys: Sender<Key>) -> Result<()
                         } else if commands.iter().any(|&c| u32::from(c) == ev.detail) {
                             command.press(ev.detail, Instant::now());
                             shared.mark_key(held.any(Instant::now()));
+                            shared.mark_return(false);
                         } else {
                             let now = Instant::now();
                             let ctrl = held.any(now);
                             shared.mark_key(ctrl);
+                            let sym = keysym_of(&conn, ev.detail as u8);
+                            shared.mark_return(matches!(sym, 0xff0d | 0xff8d));
                             if let Some(&Some(kind)) = table.get(ev.detail as usize) {
                                 let kind = if ctrl || command.any(now) {
                                     KeyKind::Edit

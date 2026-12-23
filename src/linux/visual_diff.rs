@@ -304,6 +304,45 @@ fn looks_like_bullet(
     round && solid_columns && solid_rows && centred
 }
 
+/// 星号（Tk 密码框 `show="*"` 的掩码）：小、位于行的上半部（底部明显高于基线）、
+/// 中间有一根从上到下的竖笔，并且上下都有向两侧伸出的斜笔，左右近似对称。
+fn looks_like_asterisk(
+    img: &RawBgraImage,
+    g: ScreenRect,
+    bg: (u8, u8, u8),
+    line: ScreenRect,
+) -> bool {
+    let (w, h) = (g.right - g.left, g.bottom - g.top);
+    if !(5..=14).contains(&w) || !(5..=12).contains(&h) {
+        return false;
+    }
+    let lh = line.bottom - line.top;
+    if lh < 10 || g.bottom > line.bottom - lh / 4 {
+        return false;
+    }
+    let paper = [bg.2, bg.1, bg.0];
+    let ink = |x: i32, y: i32| differs(rgb(img, x, y), paper);
+    let rows: Vec<Vec<bool>> = (g.top..g.bottom)
+        .map(|y| (g.left..g.right).map(|x| ink(x, y)).collect())
+        .collect();
+    let h = h as usize;
+    let w = w as usize;
+    // 竖笔：某一列在几乎每一行都有墨迹。
+    let stem = (0..w).find(|&x| rows.iter().filter(|r| r[x]).count() * 10 >= h * 9);
+    let Some(stem) = stem else { return false };
+    if stem < w / 4 || stem > w * 3 / 4 {
+        return false;
+    }
+    let side = |row: &Vec<bool>| {
+        (row[..stem].iter().any(|&b| b), row[stem + 1..].iter().any(|&b| b))
+    };
+    let upper = rows[..h / 2].iter().any(|r| matches!(side(r), (true, true)));
+    let lower = rows[h / 2..].iter().any(|r| matches!(side(r), (true, true)));
+    // 顶部与底部只有竖笔（或接近），不是贯穿的横笔。
+    let narrow = |row: &Vec<bool>| row.iter().filter(|&&b| b).count() * 2 <= w;
+    upper && lower && narrow(&rows[0]) && narrow(&rows[h - 1])
+}
+
 /// 块光标移开后露出原来被反色的旧字（vim 普通模式 hjkl 等）：
 /// 按键前的像素恰好是按键后像素在“背景色 <-> 光标色”之间的镜像（含抗锯齿过渡色）。
 fn uncovered_by_block(
@@ -441,10 +480,9 @@ fn analyse(
             c.rect
         }
     });
-    if segments
-        .iter()
-        .any(|&g| looks_like_bullet(after, g, bg, line))
-    {
+    if segments.iter().any(|&g| {
+        looks_like_bullet(after, g, bg, line) || looks_like_asterisk(after, g, bg, line)
+    }) {
         return None;
     }
     segments.retain(|&s| !uncovered_by_block(before, after, s, bg));

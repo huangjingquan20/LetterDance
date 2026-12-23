@@ -93,6 +93,43 @@ pub fn integer_scale(x_size: (i32, i32), a11y_size: (i32, i32)) -> i32 {
     1
 }
 
+/// 缩放程序的无障碍坐标是否已经是物理像素。
+///
+/// `screen` / `window` 是同一字符分别按屏幕坐标和窗口坐标取得的 `(x, y)`，
+/// `origin` 是 X11 客户区原点。屏幕坐标与窗口坐标之差就是该程序所用坐标系里的窗口原点：
+/// GTK3 在 `GDK_SCALE=2` 下两者都是逻辑坐标，差值约为物理原点 / 倍数；
+/// Chrome 的 `--force-device-scale-factor=2` 只把顶层窗口报成逻辑尺寸，
+/// 字符坐标却已是物理像素，差值等于物理原点本身。
+/// 返回 `None` 表示无法区分（例如窗口位于原点附近，两种解释几乎重合）。
+pub fn coords_are_physical(
+    scale: i32,
+    origin: (i32, i32),
+    screen: (i32, i32),
+    window: (i32, i32),
+) -> Option<bool> {
+    if scale <= 1 {
+        return Some(true);
+    }
+    let delta = (screen.0 - window.0, screen.1 - window.1);
+    let dist = |a: (i32, i32), b: (f32, f32)| {
+        ((a.0 as f32 - b.0).powi(2) + (a.1 as f32 - b.1).powi(2)).sqrt()
+    };
+    let physical = (origin.0 as f32, origin.1 as f32);
+    let logical = (physical.0 / scale as f32, physical.1 / scale as f32);
+    let span = dist(origin, logical);
+    if span < 12.0 {
+        return None;
+    }
+    let (dp, dl) = (dist(delta, physical), dist(delta, logical));
+    if dp < dl && dp <= span * 0.35 {
+        Some(true)
+    } else if dl < dp && dl <= span * 0.35 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// 字符格内部背景像素是否占到 45% 以上（可以安全地用纯色盖住原字）。
 pub fn background_dominates(img: &RawBgraImage, cell: ScreenRect, bg: (u8, u8, u8)) -> bool {
     let (mut near, mut total) = (0u32, 0u32);
@@ -267,6 +304,32 @@ mod tests {
         assert_eq!(grab, rect(92, 87, 100, 100));
         assert!(clip_grab(rect(200, 0, 210, 10), 3, 100, 100).is_none());
         assert!(clip_grab(rect(-20, 0, -10, 10), 3, 100, 100).is_none());
+    }
+
+    #[test]
+    fn chrome_2x_reports_physical_character_coordinates() {
+        // 窗口在 (60, 60)：字符屏幕坐标 (98, 98)，窗口坐标 (38, 38)，差值 = 物理原点。
+        assert_eq!(
+            coords_are_physical(2, (60, 60), (98, 98), (38, 38)),
+            Some(true)
+        );
+        // 窗口贴近左上角：差值仍是物理原点。
+        assert_eq!(coords_are_physical(2, (0, 28), (38, 66), (38, 38)), Some(true));
+    }
+
+    #[test]
+    fn gtk3_2x_reports_logical_character_coordinates() {
+        // 客户区原点 (65, 89)：屏幕 (41, 133) − 窗口 (9, 89) = (32, 44) ≈ 原点 / 2。
+        assert_eq!(
+            coords_are_physical(2, (65, 89), (41, 133), (9, 89)),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn origin_near_zero_is_ambiguous_and_1x_is_physical() {
+        assert_eq!(coords_are_physical(2, (2, 3), (10, 10), (8, 8)), None);
+        assert_eq!(coords_are_physical(1, (60, 60), (98, 98), (38, 38)), Some(true));
     }
 
     #[test]

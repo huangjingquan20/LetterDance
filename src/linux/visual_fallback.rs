@@ -362,7 +362,7 @@ impl Engine {
             self.claims.emitted(pid, Instant::now());
         }
         self.shared.log(format_args!(
-            "visual spawn glyphs={} cursor={:?} first_rect=({},{},{},{})",
+            "spawn source=visual glyphs={} cursor={:?} first_rect=({},{},{},{})",
             events.len(),
             found.cursor.map(|c| c.shape),
             events[0].screen_rect.left,

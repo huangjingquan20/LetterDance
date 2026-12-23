@@ -25,6 +25,7 @@ const IF_COMPONENT: &str = "org.a11y.atspi.Component";
 const IF_TEXT: &str = "org.a11y.atspi.Text";
 const IF_EVENT: &str = "org.a11y.atspi.Event.Object";
 const ROLE_PASSWORD_TEXT: u32 = 40;
+const ROLE_TERMINAL: u32 = 60;
 const ROLE_APPLICATION: u32 = 75;
 const STATE_FOCUSED: u32 = 12;
 const COORD_SCREEN: u32 = 0;
@@ -97,6 +98,21 @@ fn sender_pid(conn: &Connection, sender: &str) -> Option<u32> {
     .body()
     .deserialize()
     .ok()
+}
+
+/// 删除事件是否来自当前拥有键盘焦点的控件。查不到状态时按用户删除处理。
+fn delete_in_focused_widget(conn: &Connection, sender: &str, path: &str) -> bool {
+    let states: Option<Vec<u32>> = conn
+        .call_method(
+            Some(sender),
+            path,
+            Some(IF_ACCESSIBLE),
+            "GetState",
+            &(),
+        )
+        .ok()
+        .and_then(|m| m.body().deserialize().ok());
+    states.is_none_or(|bits| bits.first().is_some_and(|b| b & (1 << STATE_FOCUSED) != 0))
 }
 
 /// 焦点事件：记录该进程当前焦点是否是密码框，视觉兜底据此让位。
@@ -197,7 +213,11 @@ pub(super) fn spawn(shared: Shared, claims: Claims) -> Result<(), BoxError> {
                     reader_claims.event(pid, Instant::now());
                 }
                 if kind.as_str().starts_with("delete") {
-                    if reader.key_within(KEY_GATE) {
+                    // 只有焦点控件里的删除才是用户退格：输入法候选窗（ibus-ui 的 label 等）
+                    // 在组词和上屏时也会发 delete，不能因此取消刚上屏文字的动画。
+                    if reader.key_within(KEY_GATE)
+                        && delete_in_focused_widget(&reader_conn, sender.as_str(), path.as_str())
+                    {
                         // 代次递增：删除之前排队、尚未定位完的插入一律作废。
                         reader.generation.fetch_add(1, Ordering::SeqCst);
                         let _ = reader.tx.send(Msg::CancelAll);
@@ -413,6 +433,10 @@ impl Locator {
         }
         let (dest, path) = (insert.sender.as_str(), insert.path.as_str());
         let role: u32 = self.call(dest, path, IF_ACCESSIBLE, "GetRole", &())?;
+        // 终端里按回车执行命令，随后出现的输出虽然紧跟按键，但不是键入的字。
+        if role == ROLE_TERMINAL && self.shared.last_key_was_return() {
+            return Err("terminal output after Return".into());
+        }
         let secure = role == ROLE_PASSWORD_TEXT || geometry::looks_masked(&insert.text);
         if let Some(pid) = insert.pid {
             self.claims.set_secure(pid, secure);
@@ -548,15 +572,34 @@ impl Locator {
             return Ok(None);
         };
         if scale > 1 {
-            // GTK3 HiDPI：窗口内逻辑坐标 × 倍数 + X11 客户区原点。
             let Some((ox, oy, _, _)) = self.screen.active_window_rect() else {
                 return Ok(None);
             };
-            rect = ScreenRect {
-                left: ox.saturating_add(rect.left.saturating_mul(scale)),
-                top: oy.saturating_add(rect.top.saturating_mul(scale)),
-                right: ox.saturating_add(rect.right.saturating_mul(scale)),
-                bottom: oy.saturating_add(rect.bottom.saturating_mul(scale)),
+            // 顶层窗口报逻辑尺寸不代表字符坐标也是逻辑坐标（Chrome 2x 报物理像素）。
+            let physical = self
+                .call::<_, (i32, i32, i32, i32)>(
+                    &insert.sender,
+                    insert.path.as_str(),
+                    IF_TEXT,
+                    "GetCharacterExtents",
+                    &(offset, COORD_SCREEN),
+                )
+                .ok()
+                .and_then(|(sx, sy, sw, sh)| {
+                    let decision =
+                        geometry::coords_are_physical(scale, (ox, oy), (sx, sy), (x, y));
+                    Some((decision, geometry::char_rect(sx, sy, sw, sh)?))
+                });
+            rect = match physical {
+                // 已是物理屏幕坐标：直接使用。
+                Some((Some(true), screen_rect)) => screen_rect,
+                // GTK3 HiDPI：窗口内逻辑坐标 × 倍数 + X11 客户区原点。
+                _ => ScreenRect {
+                    left: ox.saturating_add(rect.left.saturating_mul(scale)),
+                    top: oy.saturating_add(rect.top.saturating_mul(scale)),
+                    right: ox.saturating_add(rect.right.saturating_mul(scale)),
+                    bottom: oy.saturating_add(rect.bottom.saturating_mul(scale)),
+                },
             };
         }
         let Some((grab, inner)) = geometry::clip_grab(rect, PAD, screen_size.0, screen_size.1)

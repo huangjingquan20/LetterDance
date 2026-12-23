@@ -52,6 +52,8 @@ pub(crate) struct Shared {
     pub enabled: Arc<AtomicBool>,
     /// 最近一次按键：`(相对 start 的毫秒数 + 1) << 1 | 是否按着 Ctrl`；0 表示从未按键。
     last_key: Arc<AtomicU64>,
+    /// 最近一次按键是回车（终端里回车后的命令输出不是用户键入的字）。
+    last_key_return: Arc<AtomicBool>,
     /// 删除事件代次，用来丢弃删除之前排队的插入。
     pub generation: Arc<AtomicU64>,
     pub start: Instant,
@@ -77,6 +79,7 @@ impl Shared {
             )),
             config_path,
             last_key: Arc::new(AtomicU64::new(0)),
+            last_key_return: Arc::new(AtomicBool::new(false)),
             generation: Arc::new(AtomicU64::new(0)),
             start: Instant::now(),
             tx,
@@ -136,6 +139,14 @@ impl Shared {
             Err(err) => self.log(format_args!("switch not saved: {err}")),
         }
         on
+    }
+
+    pub fn mark_return(&self, is_return: bool) {
+        self.last_key_return.store(is_return, Ordering::Relaxed);
+    }
+
+    pub fn last_key_was_return(&self) -> bool {
+        self.last_key_return.load(Ordering::Relaxed)
     }
 
     pub fn mark_key(&self, ctrl: bool) {
