@@ -50,6 +50,7 @@ const CLAIM_SLACK: Duration = Duration::from_millis(120);
 const EVENT_SKEW: Duration = Duration::from_millis(8);
 /// 最近发过事件的程序直接跳过，省掉截图。
 const STICKY: Duration = Duration::from_secs(2);
+const COMPOSING: Duration = Duration::from_secs(5);
 const VISUAL_ONLY_TTL: Duration = Duration::from_secs(120);
 /// 基线超过这个年龄就重新截取。
 const BASELINE_TTL: Duration = Duration::from_millis(1500);
@@ -69,6 +70,8 @@ struct AppClaim {
     secure: bool,
     /// 这个进程曾经通过无障碍上报过键入文字。
     speaks: bool,
+    /// 最近一次画出预编辑文字：组词超过 [`STICKY`] 时仍只找预编辑。
+    preedit: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -102,6 +105,19 @@ impl Claims {
     }
 
     /// AT-SPI 已经为焦点控件画出了字。
+    pub fn composing(&self, pid: u32, now: Instant) -> bool {
+        self.with(pid, |c| {
+            c.visual_only.is_none()
+                && c.speaks
+                && c.preedit
+                    .is_some_and(|t| now.saturating_duration_since(t) < COMPOSING)
+        })
+    }
+
+    pub fn saw_preedit(&self, pid: u32, at: Instant) {
+        self.with(pid, |c| c.preedit = Some(at));
+    }
+
     pub fn drawn(&self, at: Instant) {
         self.board(|b| b.drawn = Some(at));
     }
@@ -385,7 +401,11 @@ impl Engine {
         let claimed = window
             .pid
             .is_some_and(|p| self.claims.blocks(p, key.at, Instant::now()));
-        let preedit_only = claimed;
+        let preedit_only = claimed
+            || (!commit
+                && window
+                    .pid
+                    .is_some_and(|p| self.claims.composing(p, key.at)));
         // 关闭拼音显示时，无障碍程序一律不看画面：无论空闲多久都不会画出预编辑。
         let show_pinyin = self.shared.config().ime_show_pinyin;
         if (claimed && (commit || !show_pinyin))
@@ -640,6 +660,9 @@ impl Engine {
             return;
         }
         self.claims.emitted(frame.window.pid, Instant::now());
+        if let Some(pid) = frame.window.pid.filter(|_| found.preedit) {
+            self.claims.saw_preedit(pid, Instant::now());
+        }
         self.shared.log(format_args!(
             "spawn source=visual preedit={} glyphs={} cursor={:?} first_rect=({},{},{},{})",
             found.preedit,

@@ -575,7 +575,7 @@ fn analyse(
 /// 一直向右延伸的是输入框边框、表格线，不算。
 fn underline_below(img: &RawBgraImage, g: ScreenRect, bg: (u8, u8, u8)) -> Option<i32> {
     let (w, h) = (g.right - g.left, g.bottom - g.top);
-    if w < 3 || h < 7 {
+    if w < 1 || h < 7 {
         return None;
     }
     let paper = [bg.2, bg.1, bg.0];
@@ -584,11 +584,20 @@ fn underline_below(img: &RawBgraImage, g: ScreenRect, bg: (u8, u8, u8)) -> Optio
             .filter(|&x| differs(rgb(img, x, y), paper))
             .count() as i32
     };
+    // 窄字母（i、l）自身太细，借左侧已有的预编辑下划线一起判断。
+    let (left, w) = if w < 8 && inked(g.left - 6, g.left, g.bottom - 1) == 6 {
+        (g.left - 6, w + 6)
+    } else {
+        (g.left, w)
+    };
+    if w < 3 {
+        return None;
+    }
     let first = (g.bottom - 3).max(g.top + 6);
     let line = (first..(g.bottom + 4).min(img.height))
-        .find(|&y| inked(g.left, g.right, y) * 100 >= w * 95)?;
+        .find(|&y| inked(left, g.right, y) * 100 >= w * 95)?;
     // 字脚与下划线之间至少有一行大部分留白（下伸字母会穿过一部分）。
-    let gap = (line - 3..line).any(|y| inked(g.left, g.right, y) * 100 <= w * 45);
+    let gap = (line - 3..line).any(|y| inked(left, g.right, y) * 100 <= w * 45);
     (gap && inked(g.right + 3, g.right + 9, line) <= 1).then_some(line)
 }
 
@@ -981,5 +990,18 @@ pub(super) mod tests {
         let f = found(find_typed(&a, &b, req));
         assert!(f.preedit);
         assert!(f.glyphs.iter().all(|g| g.bottom <= 35), "{:?}", f.glyphs);
+    }
+
+    #[test]
+    fn narrow_preedit_letter_uses_the_line_under_its_neighbours() {
+        let (mut a, mut b) = (blank(LIGHT), blank(LIGHT));
+        for img in [&mut a, &mut b] {
+            letter(img, LIGHT, 40);
+            fill(img, LIGHT.fg, 40, 35, 8, 1);
+        }
+        fill(&mut b, LIGHT.fg, 49, 24, 2, 9);
+        fill(&mut b, LIGHT.fg, 48, 35, 4, 1);
+        let f = found(find_typed(&a, &b, Request { preedit: true, ..req() }));
+        assert!(f.preedit);
     }
 }
