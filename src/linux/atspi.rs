@@ -88,8 +88,8 @@ fn sender_pid(conn: &Connection, sender: &str) -> Option<u32> {
     .ok()
 }
 
-/// 删除事件是否来自当前拥有键盘焦点的控件。查不到状态时按用户删除处理。
-fn delete_in_focused_widget(conn: &Connection, sender: &str, path: &str) -> bool {
+/// 事件是否来自当前拥有键盘焦点的控件。查不到状态时按是处理。
+fn widget_is_focused(conn: &Connection, sender: &str, path: &str) -> bool {
     let states: Option<Vec<u32>> = conn
         .call_method(Some(sender), path, Some(IF_ACCESSIBLE), "GetState", &())
         .ok()
@@ -243,15 +243,17 @@ fn listen(conn: Connection, shared: Shared, claims: Claims) -> Result<(), BoxErr
                 .entry(sender.to_string())
                 .or_insert_with(|| sender_pid(&reader_conn, sender.as_str()));
             // 程序输出（非按键触发）不认领，避免后台刷新屏蔽视觉兜底。
-            if let Some(pid) = pid.filter(|_| reader.key_within(KEY_GATE)) {
+            // 只有焦点控件的文字才算“由无障碍处理”：状态栏、计数标签等随按键刷新
+            // 不能屏蔽画面差分。
+            let focused = reader.key_within(KEY_GATE)
+                && widget_is_focused(&reader_conn, sender.as_str(), path.as_str());
+            if let Some(pid) = pid.filter(|_| focused) {
                 reader_claims.event(pid, Instant::now());
             }
             if kind.as_str().starts_with("delete") {
                 // 只有焦点控件里的删除才是用户退格：输入法候选窗（ibus-ui 的 label 等）
                 // 在组词和上屏时也会发 delete，不能因此取消刚上屏文字的动画。
-                if reader.key_within(KEY_GATE)
-                    && delete_in_focused_widget(&reader_conn, sender.as_str(), path.as_str())
-                {
+                if focused {
                     // 代次递增：删除之前排队、尚未定位完的插入一律作废。
                     reader.generation.fetch_add(1, Ordering::SeqCst);
                     let _ = reader.tx.send(Msg::CancelAll);
