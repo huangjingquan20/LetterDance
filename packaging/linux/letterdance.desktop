@@ -4,17 +4,18 @@ Name=LetterDance
 Comment=Typing animation overlay
 Comment[zh_CN]=打字字符上浮动效
 Exec=letter_dance
-Icon=input-keyboard
+Icon=letterdance
+StartupNotify=false
 Terminal=false
 Categories=Utility;
 Actions=Settings;Diagnostics;
 
 [Desktop Action Settings]
 Name=Settings
-Name[zh_CN]=设置
+Name[zh_CN]=参数设置与打字试打体验
 Exec=letter_dance --settings
 
 [Desktop Action Diagnostics]
 Name=Diagnostics
-Name[zh_CN]=环境诊断
+Name[zh_CN]=运行状态与故障诊断
 Exec=letter_dance --diagnostics
