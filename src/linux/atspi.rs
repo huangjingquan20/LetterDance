@@ -363,10 +363,29 @@ impl Locator {
                 self.apps.clear();
             }
             let names = self.app_names(sender, path);
+            // Gecko（Firefox / Thunderbird）在 HiDPI 下上报的已是物理像素，不能再乘倍数。
+            let scale = self.is_gecko(sender, path).then_some(1);
             self.apps
-                .insert(sender.to_owned(), AppInfo { names, scale: None });
+                .insert(sender.to_owned(), AppInfo { names, scale });
         }
         &self.apps[sender]
+    }
+
+    fn is_gecko(&self, sender: &str, path: &str) -> bool {
+        let app: Result<(String, OwnedObjectPath), _> =
+            self.call(sender, path, IF_ACCESSIBLE, "GetApplication", &());
+        app.ok()
+            .and_then(|(dest, app_path)| {
+                self.property(
+                    &dest,
+                    app_path.as_str(),
+                    "org.a11y.atspi.Application",
+                    "ToolkitName",
+                )
+                .ok()
+            })
+            .and_then(|name| String::try_from(name).ok())
+            .is_some_and(|name| name.eq_ignore_ascii_case("gecko"))
     }
 
     fn app_names(&self, sender: &str, path: &str) -> Vec<String> {
