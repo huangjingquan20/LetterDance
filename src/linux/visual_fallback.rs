@@ -41,6 +41,9 @@ pub struct Key {
 const TICKS_MS: [u64; 6] = [14, 28, 45, 70, 105, 160];
 /// 输出前至少等这么久，让 AT-SPI 事件有机会认领。
 const CLAIM_WAIT: Duration = Duration::from_millis(75);
+/// 从未上报过文字的程序（xterm、Tk 等）只短暂等待，避免原字停留太久再“跳起”；
+/// 万一 AT-SPI 晚到，它会因 [`Claims::already_drawn`] 让位。
+const FIRST_WAIT: Duration = Duration::from_millis(35);
 /// 事件距按键这么近即认为由 AT-SPI 处理。
 const CLAIM_SLACK: Duration = Duration::from_millis(120);
 /// 按键时间戳与无障碍事件时间戳来自不同线程，允许的乱序。
@@ -561,7 +564,12 @@ impl Engine {
                     return;
                 }
                 // 等定位线程给出结论（如 GTK4 拿不到坐标）后再决定是否让位。
-                std::thread::sleep(CLAIM_WAIT.saturating_sub(first.elapsed()));
+                let wait = if window.pid.is_some_and(|p| self.claims.speaks(p)) {
+                    CLAIM_WAIT
+                } else {
+                    FIRST_WAIT
+                };
+                std::thread::sleep(wait.saturating_sub(first.elapsed()));
                 let yields = self.claims.is_secure(window.pid, window.id)
                     || if found.preedit {
                         self.claims.handled_since(window.pid, first)
