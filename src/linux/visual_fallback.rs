@@ -41,6 +41,8 @@ const TICKS_MS: [u64; 6] = [14, 28, 45, 70, 105, 160];
 const CLAIM_WAIT: Duration = Duration::from_millis(75);
 /// 事件距按键这么近即认为由 AT-SPI 处理。
 const CLAIM_SLACK: Duration = Duration::from_millis(120);
+/// 按键时间戳与无障碍事件时间戳来自不同线程，允许的乱序。
+const EVENT_SKEW: Duration = Duration::from_millis(8);
 /// 最近发过事件的程序直接跳过，省掉截图。
 const STICKY: Duration = Duration::from_secs(2);
 const VISUAL_ONLY_TTL: Duration = Duration::from_secs(120);
@@ -57,24 +59,78 @@ struct AppClaim {
     visual_only: Option<Instant>,
     emitted: Option<Instant>,
     secure: bool,
+    /// 这个进程曾经通过无障碍上报过键入文字。
+    speaks: bool,
 }
 
-/// AT-SPI 线程与视觉兜底之间按进程号协调。
+#[derive(Default)]
+struct Board {
+    apps: HashMap<u32, AppClaim>,
+    /// AT-SPI 最近一次真正画出焦点控件里的字（不区分进程：沙箱应用的
+    /// D-Bus 进程号与窗口 `_NET_WM_PID` 不一致）。
+    drawn: Option<Instant>,
+    /// 视觉兜底最近一次出动画。
+    visual: Option<Instant>,
+    /// 焦点事件发现密码框时的 X 焦点窗口。
+    secure_window: Option<u32>,
+}
+
+/// AT-SPI 线程与视觉兜底之间的协调。
 #[derive(Clone, Default)]
-pub struct Claims(Arc<Mutex<HashMap<u32, AppClaim>>>);
+pub struct Claims(Arc<Mutex<Board>>);
 
 impl Claims {
+    fn board<R>(&self, f: impl FnOnce(&mut Board) -> R) -> R {
+        f(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     fn with<R>(&self, pid: u32, f: impl FnOnce(&mut AppClaim) -> R) -> R {
-        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if map.len() >= PID_CACHE && !map.contains_key(&pid) {
-            map.clear();
-        }
-        f(map.entry(pid).or_default())
+        self.board(|b| {
+            if b.apps.len() >= PID_CACHE && !b.apps.contains_key(&pid) {
+                b.apps.clear();
+            }
+            f(b.apps.entry(pid).or_default())
+        })
+    }
+
+    /// AT-SPI 已经为焦点控件画出了字。
+    pub fn drawn(&self, at: Instant) {
+        self.board(|b| b.drawn = Some(at));
+    }
+
+    /// 这批按键（首键 `first`）是否已经由 AT-SPI 处理。
+    pub fn handled_since(&self, pid: Option<u32>, first: Instant) -> bool {
+        let after = |t: Option<Instant>| t.is_some_and(|t| t + EVENT_SKEW >= first);
+        let drawn = self.board(|b| after(b.drawn));
+        drawn || pid.is_some_and(|p| self.with(p, |c| after(c.last_event)))
+    }
+
+    pub fn set_secure_window(&self, window: u32, secure: bool) {
+        self.board(|b| {
+            if secure {
+                b.secure_window = Some(window);
+            } else if b.secure_window == Some(window) {
+                b.secure_window = None;
+            }
+        });
+    }
+
+    pub fn is_secure(&self, pid: Option<u32>, window: u32) -> bool {
+        self.board(|b| b.secure_window == Some(window))
+            || pid.is_some_and(|p| self.with(p, |c| c.secure))
     }
 
     /// 收到该进程的文字变化事件。
     pub fn event(&self, pid: u32, at: Instant) {
-        self.with(pid, |c| c.last_event = Some(at));
+        self.with(pid, |c| {
+            c.last_event = Some(at);
+            c.speaks = true;
+        });
+    }
+
+    /// 无障碍能为它定位提交的文字（不含 GTK4 这类只报事件不给坐标的程序）。
+    pub fn speaks(&self, pid: u32) -> bool {
+        self.with(pid, |c| c.speaks && c.visual_only.is_none())
     }
 
     /// 无障碍接口给不出字符坐标（GTK4 等）：改由视觉兜底处理。
@@ -107,15 +163,22 @@ impl Claims {
         })
     }
 
-    pub fn emitted(&self, pid: u32, at: Instant) {
-        self.with(pid, |c| c.emitted = Some(at));
+    pub fn emitted(&self, pid: Option<u32>, at: Instant) {
+        self.board(|b| b.visual = Some(at));
+        if let Some(pid) = pid {
+            self.with(pid, |c| c.emitted = Some(at));
+        }
     }
 
     /// 迟到的 AT-SPI 事件：兜底刚为它画过则不再重复。
-    pub fn already_drawn(&self, pid: u32, received: Instant) -> bool {
-        self.with(pid, |c| {
-            c.visual_only.is_none() && c.emitted.is_some_and(|t| t + CLAIM_SLACK >= received)
-        })
+    pub fn already_drawn(&self, pid: Option<u32>, received: Instant) -> bool {
+        let near = |t: Option<Instant>| t.is_some_and(|t| t + CLAIM_SLACK >= received);
+        match pid {
+            Some(pid) if self.with(pid, |c| c.visual_only.is_some()) => false,
+            Some(pid) if self.with(pid, |c| near(c.emitted)) => true,
+            // 窗口进程号与无障碍进程号不一致时只能按时间判断。
+            _ => self.board(|b| near(b.visual)),
+        }
     }
 }
 
@@ -132,6 +195,8 @@ struct Pending {
     keys: usize,
     commit: bool,
     tick: usize,
+    /// AT-SPI 程序：只找它不会上报的内联预编辑文字。
+    preedit_only: bool,
 }
 
 struct Engine {
@@ -276,21 +341,43 @@ impl Engine {
         }
         let commit = key.kind == KeyKind::Commit;
         if let Some(p) = &mut self.pending {
+            // 空格 / 数字在 AT-SPI 程序里会提交文字，由它处理。
+            if p.preedit_only && commit {
+                self.pending = None;
+                self.baseline = None;
+                return;
+            }
             p.last = key.at;
             p.keys += 1;
             p.commit |= commit;
             p.tick = 0;
             return;
         }
-        // 最近一直由 AT-SPI 处理的程序连截图都省掉。
-        let target = self.target().filter(|w| {
-            !w.pid
-                .is_some_and(|p| self.claims.blocks(p, key.at, Instant::now()))
-        });
-        let Some(window) = target.filter(|w| !self.blocked(w)) else {
+        let Some(window) = self.target() else {
             self.baseline = None;
             return;
         };
+        if self.claims.is_secure(window.pid, window.id) {
+            self.baseline = None;
+            return;
+        }
+        // 最近一直由 AT-SPI 处理的程序：它不上报内联预编辑，需要显示拼音时仍要看画面。
+        let claimed = window
+            .pid
+            .is_some_and(|p| self.claims.blocks(p, key.at, Instant::now()));
+        let preedit_only = claimed;
+        // 关闭拼音显示时，无障碍程序一律不看画面：无论空闲多久都不会画出预编辑。
+        let show_pinyin = self.shared.config().ime_show_pinyin;
+        if (claimed && (commit || !show_pinyin))
+            || (!show_pinyin && window.pid.is_some_and(|p| self.claims.speaks(p)))
+        {
+            self.baseline = None;
+            return;
+        }
+        if self.blocked(&window) {
+            self.baseline = None;
+            return;
+        }
         let fresh = self.baseline.as_ref().is_some_and(|b| {
             b.window == window && key.at.saturating_duration_since(b.at) < BASELINE_TTL
         });
@@ -305,6 +392,7 @@ impl Engine {
                 keys: 1,
                 commit,
                 tick: 0,
+                preedit_only,
             });
         }
     }
@@ -321,10 +409,11 @@ impl Engine {
             p.tick += 1;
             if p.tick >= TICKS_MS.len() {
                 let first = p.first;
-                let claimed = latest
-                    .window
-                    .pid
-                    .is_some_and(|pid| self.claims.blocks(pid, first, Instant::now()));
+                let claimed = p.preedit_only
+                    || latest
+                        .window
+                        .pid
+                        .is_some_and(|pid| self.claims.blocks(pid, first, Instant::now()));
                 if !claimed {
                     stats::bump(&self.shared.stats.received);
                     stats::bump(&self.shared.stats.no_caret);
@@ -343,8 +432,10 @@ impl Engine {
     }
 
     fn tick(&mut self) {
-        let Some((first, commit, keys)) =
-            self.pending.as_ref().map(|p| (p.first, p.commit, p.keys))
+        let Some((first, commit, keys, preedit_only)) = self
+            .pending
+            .as_ref()
+            .map(|p| (p.first, p.commit, p.keys, p.preedit_only))
         else {
             return;
         };
@@ -372,6 +463,7 @@ impl Engine {
             keys,
             may_commit: commit,
             hint,
+            preedit: self.shared.config().ime_show_pinyin,
         };
         let Some(base) = &self.baseline else { return };
         match find_typed(&base.image, &after.image, req) {
@@ -384,12 +476,25 @@ impl Engine {
             }
             Outcome::Nothing => self.give_up_or_retry(after),
             Outcome::Found(found) => {
+                // AT-SPI 程序里提交的文字归 AT-SPI；这里只补预编辑。
+                if preedit_only && !found.preedit {
+                    self.pending = None;
+                    self.caret = None;
+                    self.baseline = Some(after);
+                    return;
+                }
                 // 等定位线程给出结论（如 GTK4 拿不到坐标）后再决定是否让位。
                 std::thread::sleep(CLAIM_WAIT.saturating_sub(first.elapsed()));
-                if window
-                    .pid
-                    .is_some_and(|p| self.claims.blocks(p, first, Instant::now()))
-                {
+                let yields = self.claims.is_secure(window.pid, window.id)
+                    || if found.preedit {
+                        self.claims.handled_since(window.pid, first)
+                    } else {
+                        self.claims.handled_since(None, first)
+                            || window
+                                .pid
+                                .is_some_and(|p| self.claims.blocks(p, first, Instant::now()))
+                    };
+                if yields {
                     self.pending = None;
                     self.baseline = None;
                     return;
@@ -447,11 +552,10 @@ impl Engine {
         if events.is_empty() {
             return;
         }
-        if let Some(pid) = frame.window.pid {
-            self.claims.emitted(pid, Instant::now());
-        }
+        self.claims.emitted(frame.window.pid, Instant::now());
         self.shared.log(format_args!(
-            "spawn source=visual glyphs={} cursor={:?} first_rect=({},{},{},{})",
+            "spawn source=visual preedit={} glyphs={} cursor={:?} first_rect=({},{},{},{})",
+            found.preedit,
             events.len(),
             found.cursor.map(|c| c.shape),
             events[0].screen_rect.left,
@@ -460,7 +564,7 @@ impl Engine {
             events[0].screen_rect.height(),
         ));
         let _ = self.shared.tx.send(Msg::Spawn {
-            is_ime_commit: events.len() > 1,
+            is_ime_commit: !found.preedit && events.len() > 1,
             events,
             generation: self.shared.generation.load(Ordering::SeqCst),
         });
@@ -534,11 +638,11 @@ mod tests {
     fn late_atspi_event_is_not_drawn_twice() {
         let c = Claims::default();
         let t = Instant::now();
-        c.emitted(3, t);
-        assert!(c.already_drawn(3, t + Duration::from_millis(50)));
-        assert!(!c.already_drawn(3, t + Duration::from_millis(500)));
+        c.emitted(Some(3), t);
+        assert!(c.already_drawn(Some(3), t + Duration::from_millis(50)));
+        assert!(!c.already_drawn(Some(3), t + Duration::from_millis(500)));
         c.need_visual(3, t);
-        assert!(!c.already_drawn(3, t));
+        assert!(!c.already_drawn(Some(3), t));
     }
 
     #[test]
@@ -568,5 +672,22 @@ mod tests {
             bottom: 4000,
         };
         assert!(capture_area(huge, None).is_none());
+    }
+
+    #[test]
+    fn atspi_draw_and_password_window_apply_across_mismatched_pids() {
+        let c = Claims::default();
+        let t = Instant::now();
+        assert!(!c.handled_since(Some(9), t));
+        c.drawn(t + Duration::from_millis(20));
+        assert!(c.handled_since(Some(9), t), "sandboxed app: other pid");
+        assert!(!c.handled_since(Some(9), t + Duration::from_secs(1)));
+        c.emitted(Some(9), t);
+        assert!(c.already_drawn(Some(4), t + Duration::from_millis(30)));
+        c.set_secure_window(0x42, true);
+        assert!(c.is_secure(Some(9), 0x42));
+        assert!(!c.is_secure(Some(9), 0x43));
+        c.set_secure_window(0x42, false);
+        assert!(!c.is_secure(Some(9), 0x42));
     }
 }

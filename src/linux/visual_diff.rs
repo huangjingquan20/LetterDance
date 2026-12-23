@@ -34,6 +34,8 @@ pub struct Found {
     pub glyphs: Vec<ScreenRect>,
     pub cursor: Option<Cursor>,
     pub bg: (u8, u8, u8),
+    /// 带下划线的输入法预编辑（内联拼音）。
+    pub preedit: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -44,6 +46,8 @@ pub struct Request {
     pub may_commit: bool,
     /// 本窗口上次识别到的光标（图像内坐标）。
     pub hint: Option<Cursor>,
+    /// 是否为带下划线的预编辑文字出动画（`ime_show_pinyin`）。
+    pub preedit: bool,
 }
 
 #[derive(Debug)]
@@ -397,6 +401,7 @@ fn analyse(
     after: &RawBgraImage,
     r: ScreenRect,
     req: &Request,
+    preedit: bool,
 ) -> Option<Found> {
     let h = r.bottom - r.top;
     let bg = background(after, r);
@@ -493,10 +498,21 @@ fn analyse(
     {
         return None;
     }
-    segments.retain(|&s| !uncovered_by_block(before, after, s, bg));
+    // 预编辑会原地改写（拼音 -> 候选汉字），下划线本身就是“正在输入”的证据。
+    let underlined = preedit
+        || segments
+            .iter()
+            .copied()
+            .reduce(join)
+            .is_some_and(|u| underline_below(after, u, bg).is_some());
+    if !underlined {
+        segments.retain(|&s| !uncovered_by_block(before, after, s, bg));
+    }
     // 没有光标形状时，原处必须基本空白（或是实心块光标）：否则是标尺、状态栏在改数字。
     // 很矮的“竖条”多半是数字 1 / 字母 l，不能当作光标证据。
-    if cursor.is_none_or(|c| c.shape == CursorShape::Bar && c.rect.bottom - c.rect.top < 13) {
+    if !underlined
+        && cursor.is_none_or(|c| c.shape == CursorShape::Bar && c.rect.bottom - c.rect.top < 13)
+    {
         segments.retain(|&s| {
             let ink: i32 = columns(before, s, bg).iter().map(|c| c.count).sum();
             let area = (s.right - s.left) * (s.bottom - s.top);
@@ -508,28 +524,21 @@ fn analyse(
     if uw > max_w || uh > MAX_LINE {
         return None;
     }
-    // 整段下方有贯通细线：输入法预编辑（内联拼音），等上屏再动画。
-    if uw >= 10 && uh >= 9 {
-        let strip = ScreenRect {
-            top: union.bottom - 1,
-            ..union
-        };
-        let under = columns(after, strip, bg)
-            .iter()
-            .filter(|c| c.count > 0)
-            .count() as i32;
-        let above = ScreenRect {
-            top: union.bottom - 3,
-            bottom: union.bottom - 1,
-            ..union
-        };
-        let gap = columns(after, above, bg)
-            .iter()
-            .filter(|c| c.count == 0)
-            .count() as i32;
-        if under * 100 >= uw * 95 && gap * 100 >= uw * 80 {
+    // 整段下方有贯通细线：输入法预编辑（内联拼音）。去掉下划线后只取文字本身。
+    if let Some(line_top) = (!preedit)
+        .then(|| underline_below(after, union, bg))
+        .flatten()
+    {
+        if !req.preedit {
             return None;
         }
+        let text = ScreenRect {
+            bottom: r.bottom.min(line_top),
+            ..r
+        };
+        let mut found = analyse(before, after, text, req, true)?;
+        found.preedit = true;
+        return Some(found);
     }
 
     // CJK 近似方形。只有方块字数多于按键数才认为是整词上屏（否则是带空格的快速连打）。
@@ -554,7 +563,33 @@ fn analyse(
         }
         segments
     };
-    Some(Found { glyphs, cursor, bg })
+    Some(Found {
+        glyphs,
+        cursor,
+        bg,
+        preedit: false,
+    })
+}
+
+/// 紧贴 `g` 下缘（或在其内最下几行）且止于文字右端的细线：返回细线所在行。
+/// 一直向右延伸的是输入框边框、表格线，不算。
+fn underline_below(img: &RawBgraImage, g: ScreenRect, bg: (u8, u8, u8)) -> Option<i32> {
+    let (w, h) = (g.right - g.left, g.bottom - g.top);
+    if w < 3 || h < 7 {
+        return None;
+    }
+    let paper = [bg.2, bg.1, bg.0];
+    let inked = |from: i32, to: i32, y: i32| {
+        (from.max(0)..to.min(img.width))
+            .filter(|&x| differs(rgb(img, x, y), paper))
+            .count() as i32
+    };
+    let first = (g.bottom - 3).max(g.top + 6);
+    let line = (first..(g.bottom + 4).min(img.height))
+        .find(|&y| inked(g.left, g.right, y) * 100 >= w * 95)?;
+    // 字脚与下划线之间至少有一行大部分留白（下伸字母会穿过一部分）。
+    let gap = (line - 3..line).any(|y| inked(g.left, g.right, y) * 100 <= w * 45);
+    (gap && inked(g.right + 3, g.right + 9, line) <= 1).then_some(line)
 }
 
 fn join(a: ScreenRect, b: ScreenRect) -> ScreenRect {
@@ -581,7 +616,7 @@ pub fn find_typed(before: &RawBgraImage, after: &RawBgraImage, req: Request) -> 
     // 优先：靠近上次光标 > 带光标形状 > 靠上（标尺、状态栏通常在底部）。
     let best = list
         .into_iter()
-        .filter_map(|r| analyse(before, after, r, &req))
+        .filter_map(|r| analyse(before, after, r, &req, false))
         .min_by_key(|f| {
             let g = f.glyphs[0];
             let near = req.hint.map_or(1, |c| {
@@ -760,6 +795,7 @@ pub(super) mod tests {
                 keys: 1,
                 may_commit: true,
                 hint: None,
+                preedit: false,
             },
         ));
         assert_eq!(f.glyphs.len(), 4);
@@ -891,6 +927,7 @@ pub(super) mod tests {
                 keys: 6,
                 may_commit: true,
                 hint: None,
+                preedit: false,
             },
         ));
         assert_eq!(f.glyphs.len(), 5);
@@ -927,5 +964,22 @@ pub(super) mod tests {
             find_typed(&a, &b, Request { keys: 2, ..req() }),
             Outcome::Nothing
         ));
+    }
+
+    #[test]
+    fn underlined_preedit_animates_text_only_when_enabled() {
+        let (a, mut b) = (blank(LIGHT), blank(LIGHT));
+        for i in 0..2 {
+            letter(&mut b, LIGHT, 40 + i * 8);
+        }
+        fill(&mut b, LIGHT.fg, 41, 35, 14, 1);
+        let req = Request {
+            keys: 2,
+            preedit: true,
+            ..req()
+        };
+        let f = found(find_typed(&a, &b, req));
+        assert!(f.preedit);
+        assert!(f.glyphs.iter().all(|g| g.bottom <= 35), "{:?}", f.glyphs);
     }
 }

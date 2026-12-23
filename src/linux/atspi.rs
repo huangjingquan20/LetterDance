@@ -106,6 +106,7 @@ fn watch_focus(conn: Connection, claims: Claims) -> Result<(), BoxError> {
         .arg(0, "focused")?
         .build();
     let signals = MessageIterator::for_match_rule(rule, &conn, Some(256))?;
+    let screen = x11::Screen::new()?;
     std::thread::Builder::new()
         .name("atspi-focus".into())
         .spawn(move || {
@@ -132,8 +133,13 @@ fn watch_focus(conn: Connection, claims: Claims) -> Result<(), BoxError> {
                     )
                     .ok()
                     .and_then(|m| m.body().deserialize().ok());
-                if let (Some(role), Some(pid)) = (role, sender_pid(&conn, sender.as_str())) {
-                    claims.set_secure(pid, role == ROLE_PASSWORD_TEXT);
+                let Some(role) = role else { continue };
+                let secure = role == ROLE_PASSWORD_TEXT;
+                if let Some(window) = screen.focused_window() {
+                    claims.set_secure_window(window.id, secure);
+                }
+                if let Some(pid) = sender_pid(&conn, sender.as_str()) {
+                    claims.set_secure(pid, secure);
                 }
             }
         })?;
@@ -466,10 +472,8 @@ impl Locator {
             stats.note(target, "密码框隐私保护跳过");
             return Err("password field".into());
         }
-        if let Some(pid) = insert.pid {
-            if self.claims.already_drawn(pid, insert.received) {
-                return Err("already animated visually".into());
-            }
+        if self.claims.already_drawn(insert.pid, insert.received) {
+            return Err("already animated visually".into());
         }
         if let Some(app) = blacklisted(&cfg, &names) {
             stats::bump(&stats.blocked_blacklist);
@@ -561,6 +565,7 @@ impl Locator {
         if let Some(pid) = insert.pid {
             self.claims.has_geometry(pid);
         }
+        self.claims.drawn(insert.received);
         events.sort_by_key(|e| (e.screen_rect.top, e.screen_rect.left));
         stats::bump(&stats.caret_atspi);
         stats.note(target, "已成功触发打字动效（AT-SPI）");
@@ -573,7 +578,8 @@ impl Locator {
         ));
         let _ = self.shared.tx.send(Msg::Spawn {
             events,
-            is_ime_commit: typed > 1,
+            // 中文上屏（哪怕只有一个字）要清掉同一行还在飘的拼音。
+            is_ime_commit: typed > 1 || insert.text.chars().any(is_cjk),
             generation: insert.generation,
         });
         Ok(())
@@ -676,6 +682,10 @@ impl Locator {
             delay_ms: 0,
         }))
     }
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(c, '\u{3000}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{ff00}'..='\u{ffef}' | '\u{20000}'..='\u{3ffff}')
 }
 
 /// 密码角色或回显全是掩码符号。
