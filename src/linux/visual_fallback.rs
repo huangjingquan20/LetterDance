@@ -1,0 +1,482 @@
+//! 无无障碍接口的程序（xterm、Tk、画布、未开无障碍的浏览器、GTK4 等）的视觉兜底。
+//!
+//! 仅由真实的打字按键触发；对焦点窗口做“按键前 / 后”差分（见 `visual_diff`）。
+//! 窗口被 Composite 自动重定向，因此读到的是程序自己的像素，不含本程序浮层和遮挡窗口。
+//! AT-SPI 能处理的程序由 [`Claims`] 让位，绝不重复动画。
+
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::{Receiver, RecvTimeoutError};
+
+use super::visual_diff::{find_typed, Cursor, Found, Outcome, Request};
+use super::x11::{self, Window};
+use super::{geometry, BoxError, Msg, Shared};
+use crate::capture::{RawBgraImage, ScreenRect};
+use crate::events::SpawnGlyphEvent;
+
+/// 打字相关按键；不含任何键值。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyKind {
+    Char,
+    /// 空格 / 数字：也可能是输入法上屏。
+    Commit,
+    /// 删除、回车、方向键、组合键：丢弃基线。
+    Edit,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Key {
+    pub at: Instant,
+    pub kind: KeyKind,
+}
+
+/// 等待绘制的重试时间点（相对最后一次按键）。
+const TICKS_MS: [u64; 6] = [14, 28, 45, 70, 105, 160];
+/// 输出前至少等这么久，让 AT-SPI 事件有机会认领。
+const CLAIM_WAIT: Duration = Duration::from_millis(75);
+/// 事件距按键这么近即认为由 AT-SPI 处理。
+const CLAIM_SLACK: Duration = Duration::from_millis(120);
+/// 最近发过事件的程序直接跳过，省掉截图。
+const STICKY: Duration = Duration::from_secs(2);
+const VISUAL_ONLY_TTL: Duration = Duration::from_secs(120);
+/// 基线超过这个年龄就重新截取。
+const BASELINE_TTL: Duration = Duration::from_millis(1500);
+const MAX_PIXELS: i64 = 2600 * 1700;
+/// 已知光标位置后只截取它所在的横带。
+const BAND: i32 = 96;
+const PID_CACHE: usize = 64;
+
+#[derive(Default, Clone, Copy)]
+struct AppClaim {
+    last_event: Option<Instant>,
+    visual_only: Option<Instant>,
+    emitted: Option<Instant>,
+    secure: bool,
+}
+
+/// AT-SPI 线程与视觉兜底之间按进程号协调。
+#[derive(Clone, Default)]
+pub struct Claims(Arc<Mutex<HashMap<u32, AppClaim>>>);
+
+impl Claims {
+    fn with<R>(&self, pid: u32, f: impl FnOnce(&mut AppClaim) -> R) -> R {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= PID_CACHE && !map.contains_key(&pid) {
+            map.clear();
+        }
+        f(map.entry(pid).or_default())
+    }
+
+    /// 收到该进程的文字变化事件。
+    pub fn event(&self, pid: u32, at: Instant) {
+        self.with(pid, |c| c.last_event = Some(at));
+    }
+
+    /// 无障碍接口给不出字符坐标（GTK4 等）：改由视觉兜底处理。
+    pub fn need_visual(&self, pid: u32, at: Instant) {
+        self.with(pid, |c| c.visual_only = Some(at));
+    }
+
+    pub fn has_geometry(&self, pid: u32) {
+        self.with(pid, |c| c.visual_only = None);
+    }
+
+    pub fn set_secure(&self, pid: u32, secure: bool) {
+        self.with(pid, |c| c.secure = secure);
+    }
+
+    /// 视觉兜底是否应让位。
+    pub fn blocks(&self, pid: u32, first_key: Instant, now: Instant) -> bool {
+        self.with(pid, |c| {
+            if c.secure {
+                return true;
+            }
+            if c.visual_only
+                .is_some_and(|t| now.saturating_duration_since(t) < VISUAL_ONLY_TTL)
+            {
+                return false;
+            }
+            c.last_event.is_some_and(|t| {
+                t + CLAIM_SLACK >= first_key || now.saturating_duration_since(t) < STICKY
+            })
+        })
+    }
+
+    pub fn emitted(&self, pid: u32, at: Instant) {
+        self.with(pid, |c| c.emitted = Some(at));
+    }
+
+    /// 迟到的 AT-SPI 事件：兜底刚为它画过则不再重复。
+    pub fn already_drawn(&self, pid: u32, received: Instant) -> bool {
+        self.with(pid, |c| {
+            c.visual_only.is_none() && c.emitted.is_some_and(|t| t + CLAIM_SLACK >= received)
+        })
+    }
+}
+
+struct Baseline {
+    window: Window,
+    area: ScreenRect,
+    image: RawBgraImage,
+    at: Instant,
+}
+
+struct Pending {
+    first: Instant,
+    last: Instant,
+    keys: usize,
+    commit: bool,
+    tick: usize,
+}
+
+struct Engine {
+    shared: Shared,
+    claims: Claims,
+    screen: x11::Screen,
+    baseline: Option<Baseline>,
+    /// 当前窗口里识别到的光标（屏幕坐标）。
+    caret: Option<(u32, Cursor)>,
+    pending: Option<Pending>,
+}
+
+fn offset(r: ScreenRect, dx: i32, dy: i32) -> ScreenRect {
+    ScreenRect {
+        left: r.left + dx,
+        top: r.top + dy,
+        right: r.right + dx,
+        bottom: r.bottom + dy,
+    }
+}
+
+/// 截取区域：已知光标时取其上下一条横带，否则整个窗口（限制大小）。
+fn capture_area(window: ScreenRect, caret: Option<ScreenRect>) -> Option<ScreenRect> {
+    let mut a = window;
+    if let Some(c) = caret {
+        if c.top >= a.top && c.bottom <= a.bottom {
+            a.top = (c.top - BAND).max(a.top);
+            a.bottom = (c.bottom + BAND).min(a.bottom);
+        }
+    }
+    let (w, h) = (i64::from(a.right - a.left), i64::from(a.bottom - a.top));
+    (w >= 16 && h >= 8 && w * h <= MAX_PIXELS).then_some(a)
+}
+
+impl Engine {
+    /// 当前焦点窗口；黑名单、全屏或自身时返回 `None`。
+    fn target(&mut self) -> Option<Window> {
+        self.shared.reload_if_changed();
+        if !self.shared.enabled.load(Ordering::Relaxed) {
+            return None;
+        }
+        let cfg = self.shared.config();
+        let window = self.screen.focused_window()?;
+        if window.pid == Some(std::process::id()) {
+            return None;
+        }
+        if super::atspi::blacklisted(&cfg, &self.screen.window_names(&window)).is_some() {
+            return None;
+        }
+        if cfg.auto_disable_fullscreen && self.screen.active_window_is_fullscreen() {
+            return None;
+        }
+        Some(window)
+    }
+
+    fn grab(&mut self, window: Window, area: ScreenRect) -> Option<Baseline> {
+        let image = self.screen.capture_window(&window, area)?;
+        Some(Baseline {
+            window,
+            area,
+            image,
+            at: Instant::now(),
+        })
+    }
+
+    fn caret_in(&self, window: &Window) -> Option<Cursor> {
+        self.caret
+            .filter(|&(id, _)| id == window.id)
+            .map(|(_, c)| c)
+    }
+
+    fn key(&mut self, key: Key) {
+        if key.kind == KeyKind::Edit {
+            self.pending = None;
+            self.baseline = None;
+            self.caret = None;
+            return;
+        }
+        let commit = key.kind == KeyKind::Commit;
+        if let Some(p) = &mut self.pending {
+            p.last = key.at;
+            p.keys += 1;
+            p.commit |= commit;
+            p.tick = 0;
+            return;
+        }
+        // 最近一直由 AT-SPI 处理的程序连截图都省掉。
+        let target = self.target().filter(|w| {
+            !w.pid
+                .is_some_and(|p| self.claims.blocks(p, key.at, Instant::now()))
+        });
+        let Some(window) = target else {
+            self.baseline = None;
+            return;
+        };
+        let fresh = self.baseline.as_ref().is_some_and(|b| {
+            b.window == window && key.at.saturating_duration_since(b.at) < BASELINE_TTL
+        });
+        if !fresh {
+            let caret = self.caret_in(&window).map(|c| c.rect);
+            self.baseline = capture_area(window.rect, caret).and_then(|a| self.grab(window, a));
+        }
+        if self.baseline.is_some() {
+            self.pending = Some(Pending {
+                first: key.at,
+                last: key.at,
+                keys: 1,
+                commit,
+                tick: 0,
+            });
+        }
+    }
+
+    fn due(&self) -> Option<Instant> {
+        self.pending
+            .as_ref()
+            .map(|p| p.last + Duration::from_millis(TICKS_MS[p.tick]))
+    }
+
+    /// 没找到新字：稍后重试；放弃时把最新画面留作下一次按键的“按键前”基线。
+    fn give_up_or_retry(&mut self, latest: Baseline) {
+        if let Some(p) = &mut self.pending {
+            p.tick += 1;
+            if p.tick >= TICKS_MS.len() {
+                self.pending = None;
+                // 下次新建基线时重新截整窗。
+                self.caret = None;
+                self.baseline = Some(latest);
+            }
+        }
+    }
+
+    fn tick(&mut self) {
+        let Some((first, commit, keys)) =
+            self.pending.as_ref().map(|p| (p.first, p.commit, p.keys))
+        else {
+            return;
+        };
+        let Some(base) = &self.baseline else {
+            self.pending = None;
+            return;
+        };
+        let (window, area) = (base.window, base.area);
+        // 焦点切换或被认领：放弃。
+        if self.target().map(|w| (w.id, w.rect)) != Some((window.id, window.rect)) {
+            self.pending = None;
+            self.baseline = None;
+            return;
+        }
+        let Some(after) = self.grab(window, area) else {
+            self.pending = None;
+            self.baseline = None;
+            return;
+        };
+        let hint = self.caret_in(&window).map(|c| Cursor {
+            rect: offset(c.rect, -area.left, -area.top),
+            ..c
+        });
+        let req = Request {
+            keys,
+            may_commit: commit,
+            hint,
+        };
+        let Some(base) = &self.baseline else { return };
+        match find_typed(&base.image, &after.image, req) {
+            Outcome::Redraw => {
+                self.shared.log(format_args!("visual: skip large redraw"));
+                self.pending = None;
+                self.caret = None;
+                self.baseline = Some(after);
+            }
+            Outcome::Nothing => self.give_up_or_retry(after),
+            Outcome::Found(found) => {
+                // 等定位线程给出结论（如 GTK4 拿不到坐标）后再决定是否让位。
+                std::thread::sleep(CLAIM_WAIT.saturating_sub(first.elapsed()));
+                if window
+                    .pid
+                    .is_some_and(|p| self.claims.blocks(p, first, Instant::now()))
+                {
+                    self.pending = None;
+                    self.baseline = None;
+                    return;
+                }
+                self.emit(&after, &found);
+                if let Some(c) = found.cursor {
+                    let rect = offset(c.rect, area.left, area.top);
+                    self.caret = Some((window.id, Cursor { rect, ..c }));
+                }
+                self.pending = None;
+                self.baseline = Some(after);
+            }
+        }
+    }
+
+    fn emit(&self, frame: &Baseline, found: &Found) {
+        let cfg = self.shared.config();
+        let events: Vec<SpawnGlyphEvent> = found
+            .glyphs
+            .iter()
+            .filter_map(|&g| {
+                let glyph = geometry::unmix_glyph(&frame.image, g, found.bg)?;
+                let fg = glyph
+                    .bgra_premul
+                    .chunks_exact(4)
+                    .max_by_key(|p| p[3])
+                    .map_or((0.0, 0.0, 0.0), |p| {
+                        let a = f32::from(p[3].max(1));
+                        let under = [found.bg.2, found.bg.1, found.bg.0];
+                        let c = |i: usize| {
+                            (f32::from(p[i]) + f32::from(under[i]) * (1.0 - a / 255.0)) / 255.0
+                        };
+                        (c(2), c(1), c(0))
+                    });
+                Some(SpawnGlyphEvent {
+                    screen_rect: offset(g, frame.area.left, frame.area.top),
+                    dpi_scale: 1.0,
+                    bg_color: found.bg,
+                    use_bg_mask: cfg.enable_bg_mask,
+                    captured_glyph: Some(Arc::new(glyph)),
+                    fallback_char: None,
+                    fallback_fg_color: fg,
+                    delay_ms: 0,
+                })
+            })
+            .collect();
+        if events.is_empty() {
+            return;
+        }
+        if let Some(pid) = frame.window.pid {
+            self.claims.emitted(pid, Instant::now());
+        }
+        self.shared.log(format_args!(
+            "visual spawn glyphs={} cursor={:?} first_rect=({},{},{},{})",
+            events.len(),
+            found.cursor.map(|c| c.shape),
+            events[0].screen_rect.left,
+            events[0].screen_rect.top,
+            events[0].screen_rect.width(),
+            events[0].screen_rect.height(),
+        ));
+        let _ = self.shared.tx.send(Msg::Spawn {
+            is_ime_commit: events.len() > 1,
+            events,
+            generation: self.shared.generation.load(Ordering::SeqCst),
+        });
+    }
+}
+
+pub(super) fn spawn(shared: Shared, claims: Claims, keys: Receiver<Key>) -> Result<(), BoxError> {
+    let screen = x11::Screen::new()?;
+    std::thread::Builder::new()
+        .name("visual-fallback".into())
+        .spawn(move || {
+            let mut engine = Engine {
+                shared,
+                claims,
+                screen,
+                baseline: None,
+                caret: None,
+                pending: None,
+            };
+            loop {
+                // 空闲时完全阻塞。
+                let next = match engine.due() {
+                    None => keys.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                    Some(due) => keys.recv_timeout(due.saturating_duration_since(Instant::now())),
+                };
+                match next {
+                    Ok(key) => engine.key(key),
+                    Err(RecvTimeoutError::Timeout) => engine.tick(),
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atspi_events_suppress_the_fallback() {
+        let c = Claims::default();
+        let t = Instant::now();
+        assert!(!c.blocks(1, t, t), "unknown app is handled visually");
+        c.event(1, t);
+        assert!(c.blocks(1, t, t + Duration::from_millis(80)));
+        assert!(
+            c.blocks(1, t + Duration::from_secs(1), t + Duration::from_secs(1)),
+            "sticky"
+        );
+        assert!(!c.blocks(1, t + Duration::from_secs(5), t + Duration::from_secs(5)));
+        assert!(!c.blocks(2, t, t), "other processes unaffected");
+    }
+
+    #[test]
+    fn gtk4_without_geometry_falls_back_but_password_stays_blocked() {
+        let c = Claims::default();
+        let t = Instant::now();
+        c.event(7, t);
+        c.need_visual(7, t);
+        assert!(!c.blocks(7, t, t));
+        c.set_secure(7, true);
+        assert!(c.blocks(7, t, t));
+        c.set_secure(7, false);
+        c.has_geometry(7);
+        assert!(c.blocks(7, t, t));
+    }
+
+    #[test]
+    fn late_atspi_event_is_not_drawn_twice() {
+        let c = Claims::default();
+        let t = Instant::now();
+        c.emitted(3, t);
+        assert!(c.already_drawn(3, t + Duration::from_millis(50)));
+        assert!(!c.already_drawn(3, t + Duration::from_millis(500)));
+        c.need_visual(3, t);
+        assert!(!c.already_drawn(3, t));
+    }
+
+    #[test]
+    fn capture_area_is_a_band_around_the_caret_and_bounded() {
+        let win = ScreenRect {
+            left: 10,
+            top: 10,
+            right: 1010,
+            bottom: 810,
+        };
+        let caret = ScreenRect {
+            left: 50,
+            top: 400,
+            right: 51,
+            bottom: 416,
+        };
+        let band = capture_area(win, Some(caret)).unwrap();
+        assert_eq!(
+            (band.left, band.right, band.top, band.bottom),
+            (10, 1010, 304, 512)
+        );
+        assert_eq!(capture_area(win, None), Some(win));
+        let huge = ScreenRect {
+            left: 0,
+            top: 0,
+            right: 8000,
+            bottom: 4000,
+        };
+        assert!(capture_area(huge, None).is_none());
+    }
+}
