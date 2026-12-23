@@ -68,7 +68,7 @@ impl Overlay {
 
     /// 单实例锁：X selection 随进程连接一起消失，崩溃或 SIGKILL 后不会残留。
     pub fn claim_single_instance(&self) -> Result<bool, BoxError> {
-        let name = format!("_LETTERDANCE_INSTANCE_S{}", self.screen);
+        let name = instance_atom_name(self.screen);
         let atom = self.conn.intern_atom(false, name.as_bytes())?.reply()?.atom;
         // 独立的不可见窗口持有锁，浮层窗口重建时不受影响。
         let holder = self.conn.generate_id()?;
@@ -157,6 +157,12 @@ impl Overlay {
             return Ok(false);
         }
         let window = self.surface.window;
+        // 移动/缩放/首次映射与像素上传之间暂停其他客户端（含合成器），
+        // 否则它可能合成出一帧空白或错位画面，表现为原字闪一下。
+        let atomic = moved || !self.mapped;
+        if atomic {
+            self.conn.grab_server()?;
+        }
         if moved {
             self.conn.configure_window(
                 window,
@@ -207,6 +213,9 @@ impl Overlay {
                 band,
             )?;
         }
+        if atomic {
+            self.conn.ungrab_server()?;
+        }
         self.conn.flush()?;
         self.shown.clone_from(&self.frame);
         Ok(true)
@@ -217,6 +226,21 @@ impl Overlay {
         self.conn.get_input_focus()?.reply()?;
         Ok(())
     }
+}
+
+/// 是否有常驻进程持有单实例锁。
+pub(super) fn instance_running() -> Result<bool, BoxError> {
+    let (conn, screen) = x11rb::connect(None)?;
+    let atom = conn
+        .intern_atom(false, instance_atom_name(screen).as_bytes())?
+        .reply()?
+        .atom;
+    let owner = conn.get_selection_owner(atom)?.reply()?.owner;
+    Ok(owner != x11rb::NONE)
+}
+
+pub(super) fn instance_atom_name(screen: usize) -> String {
+    format!("_LETTERDANCE_INSTANCE_S{screen}")
 }
 
 fn create_surface(
@@ -528,6 +552,27 @@ pub(super) mod tests {
         assert!(buf
             .chunks_exact(4)
             .all(|p| p[..3].iter().all(|&c| c <= p[3])));
+    }
+
+    #[test]
+    fn vertical_rise_moves_the_ink_centroid_smoothly() {
+        // 2px 宽、4px 高的字形从 13px 下方以 1/8px 步进上浮，墨迹重心必须同步连续移动。
+        let centroid = |dy: f32| {
+            let mut s = snapshot(1.0, dy);
+            s.mask_active = false;
+            let buf = compose(&[s], 10, 10, 4, 24);
+            let (mut sum, mut weight) = (0.0f32, 0.0f32);
+            for (i, p) in buf.chunks_exact(4).enumerate() {
+                sum += (i / 4) as f32 * f32::from(p[3]);
+                weight += f32::from(p[3]);
+            }
+            sum / weight
+        };
+        let landed = centroid(0.0);
+        for step in 0..=104 {
+            let dy = 13.0 - step as f32 / 8.0;
+            assert!((centroid(dy) - landed - dy).abs() < 0.02, "dy={dy}");
+        }
     }
 
     #[test]

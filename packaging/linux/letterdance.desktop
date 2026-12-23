@@ -7,3 +7,14 @@ Exec=letter_dance
 Icon=input-keyboard
 Terminal=false
 Categories=Utility;
+Actions=Settings;Diagnostics;
+
+[Desktop Action Settings]
+Name=Settings
+Name[zh_CN]=设置
+Exec=letter_dance --settings
+
+[Desktop Action Diagnostics]
+Name=Diagnostics
+Name[zh_CN]=环境诊断
+Exec=letter_dance --diagnostics

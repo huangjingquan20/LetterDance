@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::time::SystemTime;
 
-use crate::config::Config;
+use crate::config::{Config, PerformanceTier};
 
 const MAX_BYTES: u64 = 64 * 1024;
 
@@ -39,6 +39,156 @@ pub fn load(path: &Path) -> Result<Config, String> {
 pub fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
     let meta = fs::metadata(path).ok()?;
     Some((meta.modified().ok()?, meta.len()))
+}
+
+/// 原子写入（临时文件 + 改名），避免运行中的进程读到半个文件；符号链接写到真实文件。
+fn write_atomic(
+    path: &Path,
+    write: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let real = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Some(dir) = real.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = real.with_extension(format!("toml.tmp{}", std::process::id()));
+    let done = write(&tmp).and_then(|()| fs::rename(&tmp, &real));
+    if done.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    done
+}
+
+pub fn save(path: &Path, cfg: &Config) -> std::io::Result<()> {
+    write_atomic(path, |tmp| cfg.save_to(tmp))
+}
+
+/// 只改顶层 `enabled` 一行，保留用户的注释与排版。
+fn with_enabled(text: &str, enabled: bool) -> String {
+    let line = format!("enabled = {enabled}");
+    let (bom, body) = match text.strip_prefix('\u{FEFF}') {
+        Some(rest) => ("\u{FEFF}", rest),
+        None => ("", text),
+    };
+    let mut found = false;
+    let mut out: String = body
+        .split_inclusive('\n')
+        .map(|l| {
+            let is_key = !found
+                && l.trim_start()
+                    .strip_prefix("enabled")
+                    .is_some_and(|rest| rest.trim_start().starts_with('='));
+            if !is_key {
+                return l.to_string();
+            }
+            found = true;
+            let end = &l[l.trim_end_matches(['\r', '\n']).len()..];
+            format!("{line}{end}")
+        })
+        .collect();
+    if !found {
+        out = format!("{line}\n{out}");
+    }
+    format!("{bom}{out}")
+}
+
+/// 快捷键/托盘切换后写回开关状态，让设置窗口与下次启动看到的一致。无效文件保持原样。
+pub fn persist_enabled(path: &Path, enabled: bool) -> Result<(), String> {
+    if load(path)?.enabled == enabled {
+        return Ok(());
+    }
+    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let next = with_enabled(&text, enabled);
+    write_atomic(path, |tmp| fs::write(tmp, next)).map_err(|e| e.to_string())
+}
+
+/// 手感预设只覆盖运动参数与帧率档位。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Preset {
+    pub label: &'static str,
+    pub tier: PerformanceTier,
+    pub duration_ms: u32,
+    pub float_distance: f32,
+    pub jitter_amplitude: f32,
+    pub jitter_rotation_deg: f32,
+    pub stagger_ms: u32,
+}
+
+pub const PRESETS: [Preset; 3] = [
+    Preset {
+        label: "丝滑默认 (Silky Default)",
+        tier: PerformanceTier::High,
+        duration_ms: 340,
+        float_distance: 13.0,
+        jitter_amplitude: 0.0,
+        jitter_rotation_deg: 0.0,
+        stagger_ms: 26,
+    },
+    Preset {
+        label: "轻快极速 (Snappy)",
+        tier: PerformanceTier::High,
+        duration_ms: 180,
+        float_distance: 8.0,
+        jitter_amplitude: 0.0,
+        jitter_rotation_deg: 0.0,
+        stagger_ms: 12,
+    },
+    Preset {
+        label: "灵动微抖 (Playful Jitter)",
+        tier: PerformanceTier::High,
+        duration_ms: 400,
+        float_distance: 14.0,
+        jitter_amplitude: 2.5,
+        jitter_rotation_deg: 7.0,
+        stagger_ms: 34,
+    },
+];
+
+impl Preset {
+    pub fn apply_to(&self, cfg: &mut Config) {
+        cfg.performance_tier = self.tier;
+        cfg.duration_ms = self.duration_ms;
+        cfg.float_distance = self.float_distance;
+        cfg.jitter_amplitude = self.jitter_amplitude;
+        cfg.jitter_rotation_deg = self.jitter_rotation_deg;
+        cfg.stagger_ms = self.stagger_ms;
+    }
+}
+
+/// 黑名单编辑框：逗号（含中文逗号/顿号）、分号或换行分隔，忽略大小写去重。
+pub fn parse_blacklist(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in text.split([',', '，', '、', ';', '；', '\n', '\r']) {
+        let item = item.trim();
+        if !item.is_empty() && !out.iter().any(|o| o.to_lowercase() == item.to_lowercase()) {
+            out.push(item.to_string());
+        }
+    }
+    out
+}
+
+/// 把设置窗口的结果合并进磁盘上的最新配置：窗口里没有的字段原样保留；
+/// 开关若用户没动过（等于打开窗口时的值），保留期间快捷键/托盘改出的状态。
+/// 磁盘文件无效时先备份为 `config.toml.bak` 再覆盖。
+pub fn apply(path: &Path, form: &Config, enabled_when_opened: bool) -> Result<Config, String> {
+    let mut cfg = load(path).unwrap_or_else(|_| {
+        let _ = fs::copy(path, path.with_extension("toml.bak"));
+        Config::default()
+    });
+    if form.enabled != enabled_when_opened {
+        cfg.enabled = form.enabled;
+    }
+    cfg.performance_tier = form.performance_tier;
+    cfg.duration_ms = form.duration_ms;
+    cfg.float_distance = form.float_distance;
+    cfg.jitter_amplitude = form.jitter_amplitude;
+    cfg.jitter_rotation_deg = form.jitter_rotation_deg;
+    cfg.stagger_ms = form.stagger_ms;
+    cfg.enable_bg_mask = form.enable_bg_mask;
+    cfg.opacity = form.opacity;
+    cfg.blacklist_processes = form.blacklist_processes.clone();
+    cfg.sanitize();
+    save(path, &cfg).map_err(|e| format!("保存失败: {e}"))?;
+    Ok(cfg)
 }
 
 #[cfg(test)]
@@ -98,5 +248,82 @@ mod tests {
         fs::create_dir_all(big.parent().unwrap()).unwrap();
         fs::write(&big, vec![b'#'; 70_000]).unwrap();
         assert!(load(&big).is_err());
+    }
+
+    #[test]
+    fn presets_survive_sanitize_and_round_trip() {
+        for (i, preset) in PRESETS.iter().enumerate() {
+            let path = temp(&format!("preset{i}"));
+            let mut form = Config::default();
+            preset.apply_to(&mut form);
+            let saved = apply(&path, &form, true).unwrap();
+            let back = load(&path).unwrap();
+            for cfg in [saved, back] {
+                let mut expect = form.clone();
+                preset.apply_to(&mut expect);
+                assert_eq!(cfg.duration_ms, preset.duration_ms);
+                assert_eq!(cfg.float_distance, preset.float_distance);
+                assert_eq!(cfg.jitter_amplitude, preset.jitter_amplitude);
+                assert_eq!(cfg.jitter_rotation_deg, preset.jitter_rotation_deg);
+                assert_eq!(cfg.stagger_ms, preset.stagger_ms);
+                assert_eq!(cfg.performance_tier, preset.tier);
+            }
+        }
+    }
+
+    #[test]
+    fn apply_keeps_hidden_fields_and_runtime_pause() {
+        let path = temp("apply");
+        let mut disk = Config {
+            primary_color: "#112233".into(),
+            ..Config::default()
+        };
+        disk.enabled = false; // 窗口打开后按了快捷键
+        save(&path, &disk).unwrap();
+        let form = Config {
+            opacity: 0.5,
+            blacklist_processes: parse_blacklist("a, B\n b，c、、\n"),
+            ..Config::default()
+        };
+        let out = apply(&path, &form, true).unwrap();
+        assert!(!out.enabled);
+        assert_eq!(out.primary_color, "#112233");
+        assert_eq!(out.opacity, 0.5);
+        assert_eq!(out.blacklist_processes, ["a", "B", "c"]);
+        assert!(apply(&path, &form, false).unwrap().enabled);
+    }
+
+    #[test]
+    fn apply_backs_up_a_broken_file() {
+        let path = temp("broken-apply");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "][ precious").unwrap();
+        apply(&path, &Config::default(), true).unwrap();
+        assert_eq!(
+            fs::read_to_string(path.with_extension("toml.bak")).unwrap(),
+            "][ precious"
+        );
+        assert!(load(&path).is_ok());
+    }
+
+    #[test]
+    fn persisting_the_switch_keeps_comments_and_skips_broken_files() {
+        assert_eq!(
+            with_enabled("# c\r\nenabled=true\r\nx = 1", false),
+            "# c\r\nenabled = false\r\nx = 1"
+        );
+        assert_eq!(
+            with_enabled("\u{FEFF}x = 1\n", false),
+            "\u{FEFF}enabled = false\nx = 1\n"
+        );
+        let path = temp("switch");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "# mine\nconfig_version = 6\nduration_ms = 123\n").unwrap();
+        persist_enabled(&path, false).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# mine") && !load(&path).unwrap().enabled);
+        fs::write(&path, "][").unwrap();
+        assert!(persist_enabled(&path, true).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "][");
     }
 }

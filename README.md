@@ -15,16 +15,17 @@
 ```bash
 ./scripts/build-linux.sh                       # 需要 Rust 1.85+
 sudo apt install ./dist/letterdance_*_amd64.deb
-letter_dance --diagnose                        # 检查会话 / X11 / 无障碍总线 / 托盘 / 配置
+letter_dance --settings                        # 图形设置窗口（--diagnostics 直接打开诊断页）
+letter_dance --diagnose                        # 终端里检查会话 / X11 / 无障碍总线 / 托盘 / 配置
 letter_dance                                   # 排查问题时加 --debug
 ```
 
-- 配置文件：`~/.config/letterdance/config.toml`，保存后下一次输入时自动生效（也可发送 `SIGHUP`）。文件有语法错误时启动用默认值并给出警告；运行中改错则保留上一份有效配置。
-- 暂停/恢复：托盘菜单或 `Ctrl+Alt+Shift+K`。
+- 配置文件：`~/.config/letterdance/config.toml`，保存后立即生效（也可发送 `SIGHUP`）。文件有语法错误时启动用默认值并给出警告；运行中改错则保留上一份有效配置。
+- 暂停/恢复：托盘菜单或 `Ctrl+Alt+Shift+K`。开关状态会写回配置文件，重启后保持；托盘图标蓝色为启用、灰色为暂停。
 - 已实测：GTK3 编辑框（Mousepad）、VTE 终端（xfce4-terminal）、Chrome（需加 `--force-renderer-accessibility`）、IBus 中文输入法；支持 2 倍 HiDPI（`GDK_SCALE=2`）。
 - 不支持：Wayland、GTK4 控件（不提供屏幕坐标，安全跳过）、xterm 等没有无障碍接口的程序。
 - 隐私：完全本地运行，不联网。只用按键事件判断“刚刚有没有按键、是否按住 Ctrl、是否为删除键”，不记录按了什么字符；密码框和黑名单程序会跳过。
-- Linux 版没有参数设置 / 故障诊断窗口，请直接编辑配置文件。
+- 设置与诊断窗口：托盘菜单或应用菜单打开，可调预设、帧率档位、动画参数、黑名单和开机自启。需要系统自带的 GTK3 运行库（运行时加载，编译不需要 `-dev` 包）；没有时退回为打开配置文件。在窗口里保存会重写配置文件，手写注释不保留。
 
 ---
 

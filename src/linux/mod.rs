@@ -7,11 +7,15 @@
 
 mod atspi;
 mod geometry;
+mod gtk;
 mod overlay;
+mod pacer;
 mod settings;
 mod tray;
 mod visual_diff;
 mod visual_fallback;
+mod ui;
+mod watch;
 mod x11;
 
 use std::io::Write;
@@ -118,6 +122,22 @@ impl Shared {
         }
     }
 
+    /// 快捷键 / 托盘切换开关，并写回配置让设置窗口与重启后保持一致。
+    pub fn toggle(&self) -> bool {
+        let on = !self.enabled.load(Ordering::Relaxed);
+        self.enabled.store(on, Ordering::Relaxed);
+        match settings::persist_enabled(&self.config_path, on) {
+            Ok(()) => {
+                let mut current = self.config.write().unwrap_or_else(|e| e.into_inner());
+                let mut next = Config::clone(&current);
+                next.enabled = on;
+                *current = Arc::new(next);
+            }
+            Err(err) => self.log(format_args!("switch not saved: {err}")),
+        }
+        on
+    }
+
     pub fn mark_key(&self, ctrl: bool) {
         let ms = self.start.elapsed().as_millis() as u64 + 1;
         self.last_key
@@ -151,7 +171,9 @@ pub(crate) fn warn(line: std::fmt::Arguments<'_>) {
 }
 
 const HELP: &str = "LetterDance (Linux / X11)
-用法: letter_dance [--debug] [--diagnose] [--version] [--help]
+用法: letter_dance [--settings|--diagnostics] [--debug] [--diagnose] [--version] [--help]
+  --settings  打开图形设置窗口
+  --diagnostics 打开图形环境诊断页
   --debug     向 stderr 输出运行日志（不含任何输入内容）
   --diagnose  检查 X11 / 合成器 / 无障碍总线 / 托盘 / 配置 后退出
 快捷键: Ctrl+Alt+Shift+K 暂停/恢复";
@@ -163,11 +185,14 @@ const WAYLAND_HINT: &str =
 pub fn run() -> i32 {
     let mut debug = std::env::var_os("LETTERDANCE_DEBUG").is_some();
     let mut diagnose = false;
+    let mut window = None;
     for arg in std::env::args_os().skip(1) {
         match arg.to_str() {
             Some("--debug") => debug = true,
             Some("--diagnose") => diagnose = true,
             Some("--autostart") => {}
+            Some("--settings") => window = Some(false),
+            Some("--diagnostics") => window = Some(true),
             Some("--version") => {
                 println!("letter_dance {}", env!("CARGO_PKG_VERSION"));
                 return 0;
@@ -184,6 +209,9 @@ pub fn run() -> i32 {
     }
     if diagnose {
         return run_diagnose();
+    }
+    if let Some(diagnostics) = window {
+        return run_window(diagnostics);
     }
     match run_app(debug) {
         Ok(()) => 0,
@@ -207,29 +235,86 @@ fn wayland_session() -> bool {
     )
 }
 
-fn run_diagnose() -> i32 {
-    let mut ok = true;
-    let mut report = |name: &str, result: Result<String, String>| match result {
-        Ok(detail) => println!("[ OK ] {name}: {detail}"),
-        Err(detail) => {
-            ok = false;
-            println!("[FAIL] {name}: {detail}");
+fn run_window(diagnostics: bool) -> i32 {
+    match ui::run(diagnostics) {
+        Ok(()) => 0,
+        Err(err) => {
+            let path = Config::config_path();
+            warn(format_args!(
+                "无法打开设置窗口: {err}；改为打开配置文件 {}",
+                path.display()
+            ));
+            tray::open_config(path);
+            // 等后台 xdg-open 结束，否则进程退出会丢掉它。
+            std::thread::sleep(Duration::from_secs(2));
+            1
         }
-    };
-    if wayland_session() {
-        report("会话", Err(WAYLAND_HINT.into()));
     }
-    report("X11", x11::probe());
-    report("AT-SPI", atspi::probe());
-    report("托盘", tray::probe());
+}
+
+/// (结果, 项目, 说明)；`None` 表示仅供参考、不影响退出码。
+type Check = (Option<bool>, &'static str, String);
+
+fn diagnose_report() -> Vec<Check> {
+    let check = |name, result: Result<String, String>| match result {
+        Ok(detail) => (Some(true), name, detail),
+        Err(detail) => (Some(false), name, detail),
+    };
+    let mut out = Vec::new();
+    if wayland_session() {
+        out.push(check("会话", Err(WAYLAND_HINT.into())));
+    }
+    out.push(check("X11", x11::probe()));
+    out.push(check("AT-SPI", atspi::probe()));
+    out.push(check("托盘", tray::probe()));
     let path = Config::config_path();
-    report(
+    out.push(check(
         "配置",
         settings::load(&path)
             .map(|_| path.display().to_string())
             .map_err(|e| format!("{} {e}", path.display())),
-    );
-    i32::from(!ok)
+    ));
+    out.push((
+        None,
+        "运行状态",
+        match overlay::instance_running() {
+            Ok(true) => "LetterDance 正在运行",
+            Ok(false) => "LetterDance 未运行",
+            Err(_) => "无法查询",
+        }
+        .into(),
+    ));
+    out.push((
+        None,
+        "开机自启",
+        if tray::autostart_enabled() {
+            "已开启"
+        } else {
+            "未开启"
+        }
+        .into(),
+    ));
+    out
+}
+
+fn render_report(checks: &[Check]) -> String {
+    checks
+        .iter()
+        .map(|(ok, name, detail)| {
+            let tag = match ok {
+                Some(true) => "[ OK ]",
+                Some(false) => "[FAIL]",
+                None => "[INFO]",
+            };
+            format!("{tag} {name}: {detail}\n")
+        })
+        .collect()
+}
+
+fn run_diagnose() -> i32 {
+    let checks = diagnose_report();
+    print!("{}", render_report(&checks));
+    i32::from(checks.iter().any(|c| c.0 == Some(false)))
 }
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -263,6 +348,10 @@ fn run_app(debug: bool) -> Result<(), BoxError> {
 
     let (tx, rx) = unbounded::<Msg>();
     let shared = Shared::new(Config::config_path(), tx.clone(), debug);
+    // 设置窗口/编辑器保存后立即生效；监视失败时仍有“下次输入时重载”兜底。
+    if let Err(err) = watch::spawn(&shared.config_path, tx.clone()) {
+        warn(format_args!("无法监视配置文件: {err}"));
+    }
     spawn_signal_thread(tx)?;
     let claims = visual_fallback::Claims::default();
     let (key_tx, key_rx) = crossbeam_channel::bounded(64);
@@ -290,11 +379,12 @@ fn run_app(debug: bool) -> Result<(), BoxError> {
     let mut animator = Animator::new();
     // AT-SPI 事件就是真实插入，不需要 Windows 版按屏幕位置做的 30 秒防重。
     animator.set_position_history(false);
-    let mut next_frame: Option<Instant> = None;
+    animator.set_opaque_landing(true);
+    let mut pacer = pacer::Pacer::default();
     let mut scale = 1.0f32;
     'main: loop {
         // 空闲时完全阻塞；动画中按固定节拍醒来。
-        let first = match next_frame {
+        let first = match pacer.due() {
             None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
             Some(due) => rx.recv_timeout(due.saturating_duration_since(Instant::now())),
         };
@@ -326,8 +416,7 @@ fn run_app(debug: bool) -> Result<(), BoxError> {
                 }
                 Msg::CancelAll => animator.cancel_all(),
                 Msg::Toggle => {
-                    let on = !shared.enabled.load(Ordering::Relaxed);
-                    shared.enabled.store(on, Ordering::Relaxed);
+                    let on = shared.toggle();
                     if !on {
                         animator.cancel_all();
                     }
@@ -350,18 +439,14 @@ fn run_app(debug: bool) -> Result<(), BoxError> {
         animator.prune_expired(now);
         if animator.is_empty() {
             overlay.hide()?;
-            next_frame = None;
+            pacer.stop();
             continue;
         }
-        if !spawned && next_frame.is_some_and(|due| now < due) {
+        if !spawned && pacer.due().is_some_and(|due| now < due) {
             continue;
         }
         let cfg = shared.config();
-        let interval = Duration::from_millis(u64::from(cfg.performance_tier.frame_interval_ms()));
-        next_frame = Some(match next_frame {
-            Some(due) if !spawned && due + interval > now => due + interval,
-            _ => now + interval,
-        });
+        pacer.rendered(now, pacer::frame_interval(cfg.performance_tier));
         let snapshots = animator.snapshots(now);
         if let Some(bounds) = geometry::overlay_bounds(&snapshots, &cfg, scale) {
             let began = shared.debug.then(Instant::now);

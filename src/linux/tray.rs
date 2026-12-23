@@ -65,7 +65,7 @@ fn autostart_entry(exe: &str) -> String {
     )
 }
 
-fn set_autostart(enable: bool) -> std::io::Result<()> {
+pub(super) fn set_autostart(enable: bool) -> std::io::Result<()> {
     let Some(path) = autostart_path() else {
         return Ok(());
     };
@@ -85,8 +85,28 @@ fn set_autostart(enable: bool) -> std::io::Result<()> {
     fs::write(path, autostart_entry(&exe.to_string_lossy()))
 }
 
+pub(super) fn autostart_enabled() -> bool {
+    autostart_path().is_some_and(|p| p.exists())
+}
+
+/// 再启动一个本程序（设置窗口等），后台回收子进程避免僵尸。
+pub(super) fn spawn_self(args: &[&str]) -> std::io::Result<()> {
+    // 升级覆盖安装后 `current_exe` 会带 " (deleted)"，此时仍可经 /proc/self/exe 启动。
+    let exe = std::env::current_exe()
+        .ok()
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from("/proc/self/exe"));
+    let mut child = std::process::Command::new(exe).args(args).spawn()?;
+    std::thread::Builder::new()
+        .name("reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        })?;
+    Ok(())
+}
+
 /// 用系统默认编辑器打开配置；在后台线程回收子进程，避免僵尸进程和阻塞托盘。
-fn open_config(path: PathBuf) {
+pub(super) fn open_config(path: PathBuf) {
     let spawned = std::thread::Builder::new()
         .name("xdg-open".into())
         .spawn(move || {
@@ -110,17 +130,30 @@ fn open_config(path: PathBuf) {
     }
 }
 
-/// 32x32 ARGB32（网络字节序）图标：蓝底上浮箭头。
-fn icon() -> ksni::Icon {
+/// 32x32 ARGB32（网络字节序）图标：启用时蓝底白箭头，暂停时灰底暂停符。
+fn icon(active: bool) -> ksni::Icon {
+    let (bg, fg): ([u8; 4], [u8; 4]) = if active {
+        ([255, 59, 130, 246], [255, 255, 255, 255])
+    } else {
+        ([255, 128, 132, 140], [255, 214, 216, 220])
+    };
     let mut data = Vec::with_capacity(32 * 32 * 4);
     for y in 0i32..32 {
         for x in 0i32..32 {
-            let arrow_head = (6..15).contains(&y) && (x - 16).abs() <= y - 6;
-            let arrow_stem = (15..26).contains(&y) && (13..20).contains(&x);
-            data.extend_from_slice(if arrow_head || arrow_stem {
-                &[255, 255, 255, 255]
+            let mark = if active {
+                ((6..15).contains(&y) && (x - 16).abs() <= y - 6)
+                    || ((15..26).contains(&y) && (13..20).contains(&x))
             } else {
-                &[255, 59, 130, 246]
+                (8..24).contains(&y) && ((10..14).contains(&x) || (18..22).contains(&x))
+            };
+            // 圆角：角落像素透明。
+            let (dx, dy) = ((6 - x).max(x - 25).max(0), (6 - y).max(y - 25).max(0));
+            data.extend_from_slice(&if dx * dx + dy * dy > 40 {
+                [0; 4]
+            } else if mark {
+                fg
+            } else {
+                bg
             });
         }
     }
@@ -131,17 +164,46 @@ fn icon() -> ksni::Icon {
     }
 }
 
+fn status_text(active: bool) -> &'static str {
+    if active {
+        "动效已启用 · Ctrl+Alt+Shift+K 暂停"
+    } else {
+        "动效已暂停 · Ctrl+Alt+Shift+K 恢复"
+    }
+}
+
+fn open_window(t: &mut AppTray, flag: &str) {
+    if let Err(err) = spawn_self(&[flag]) {
+        super::warn(format_args!(
+            "无法打开窗口: {err}，请编辑 {}",
+            t.shared.config_path.display()
+        ));
+    }
+}
+
 impl ksni::Tray for AppTray {
     fn id(&self) -> String {
         "letterdance".into()
     }
 
     fn title(&self) -> String {
-        "LetterDance".into()
+        if self.shared.enabled.load(Ordering::Relaxed) {
+            "LetterDance".into()
+        } else {
+            "LetterDance（已暂停）".into()
+        }
+    }
+
+    fn tool_tip(&self) -> ksni::ToolTip {
+        ksni::ToolTip {
+            title: "LetterDance".into(),
+            description: status_text(self.shared.enabled.load(Ordering::Relaxed)).into(),
+            ..Default::default()
+        }
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        vec![icon()]
+        vec![icon(self.shared.enabled.load(Ordering::Relaxed))]
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
@@ -167,6 +229,11 @@ impl ksni::Tray for AppTray {
                 ..Default::default()
             }
             .into(),
+            item("设置 / Settings…", |t| open_window(t, "--settings")),
+            item("环境诊断 / Diagnostics…", |t| {
+                open_window(t, "--diagnostics")
+            }),
+            ksni::MenuItem::Separator,
             item("打开配置文件", |t| {
                 open_config(t.shared.config_path.clone())
             }),
@@ -175,10 +242,9 @@ impl ksni::Tray for AppTray {
             }),
             CheckmarkItem {
                 label: "开机自启".into(),
-                checked: autostart_path().is_some_and(|p| p.exists()),
+                checked: autostart_enabled(),
                 activate: Box::new(|_: &mut Self| {
-                    let enabled = autostart_path().is_some_and(|p| p.exists());
-                    if let Err(err) = set_autostart(!enabled) {
+                    if let Err(err) = set_autostart(!autostart_enabled()) {
                         eprintln!("设置开机自启失败: {err}");
                     }
                 }),
@@ -196,6 +262,23 @@ impl ksni::Tray for AppTray {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ksni::Tray as _;
+
+    #[test]
+    fn paused_icon_and_tooltip_follow_the_switch() {
+        let path = std::env::temp_dir().join(format!("ld-tray-{}/config.toml", std::process::id()));
+        let tray = AppTray {
+            shared: Shared::new(path, crossbeam_channel::unbounded().0, false),
+        };
+        let look = |t: &AppTray| (t.icon_pixmap()[0].data.clone(), t.tool_tip().description);
+        let active = look(&tray);
+        tray.shared.enabled.store(false, Ordering::Relaxed);
+        let paused = look(&tray);
+        assert!(active.0 != paused.0 && active.1 != paused.1);
+        // 暂停图标是灰色（无蓝色像素）。
+        assert!(paused.0.chunks_exact(4).all(|p| p[1].abs_diff(p[3]) < 16));
+        assert_eq!(paused.0.len(), 32 * 32 * 4);
+    }
 
     #[test]
     fn autostart_exec_is_quoted_per_desktop_entry_spec() {
@@ -210,6 +293,6 @@ mod tests {
 
     #[test]
     fn tray_icon_is_32x32_argb() {
-        assert_eq!(icon().data.len(), 32 * 32 * 4);
+        assert_eq!(icon(true).data.len(), 32 * 32 * 4);
     }
 }
