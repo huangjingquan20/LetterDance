@@ -27,6 +27,8 @@ pub enum KeyKind {
     Erase,
     /// 回车、方向键、组合键等：丢弃基线。
     Edit,
+    /// 焦点窗口变化（不是按键）。
+    Focus,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -48,6 +50,9 @@ const STICKY: Duration = Duration::from_secs(2);
 const VISUAL_ONLY_TTL: Duration = Duration::from_secs(120);
 /// 基线超过这个年龄就重新截取。
 const BASELINE_TTL: Duration = Duration::from_millis(1500);
+/// 焦点变化 / 编辑键之后多久重截基线；打字停顿之后多久。
+const SETTLE_FOCUS: Duration = Duration::from_millis(250);
+const SETTLE_IDLE: Duration = Duration::from_millis(450);
 const MAX_PIXELS: i64 = 2600 * 1700;
 /// 已知光标位置后只截取它所在的横带。
 const BAND: i32 = 96;
@@ -209,6 +214,10 @@ struct Engine {
     pending: Option<Pending>,
     /// 上一个单键字符出现之前的画面，供“退格后立刻重打”使用。
     undo: Option<Baseline>,
+    /// 停顿时截好的画面：程序比本进程先画出新字时，现截的基线里已经有它。
+    stale: Option<Baseline>,
+    /// 计划中的一次性基线刷新（空闲时不轮询）。
+    settle: Option<Instant>,
 }
 
 fn offset(r: ScreenRect, dx: i32, dy: i32) -> ScreenRect {
@@ -319,7 +328,13 @@ impl Engine {
 
     fn key(&mut self, key: Key) {
         match key.kind {
+            KeyKind::Focus => {
+                self.settle = Some(key.at + SETTLE_FOCUS);
+                return;
+            }
             KeyKind::Edit => {
+                self.settle = Some(key.at + SETTLE_FOCUS);
+                self.stale = None;
                 self.pending = None;
                 self.baseline = None;
                 self.caret = None;
@@ -328,6 +343,8 @@ impl Engine {
             }
             KeyKind::Erase => {
                 // 紧接着重打时程序可能还没重绘完，现截的基线会含着刚删掉的字。
+                self.settle = Some(key.at + SETTLE_IDLE);
+                self.stale = None;
                 self.pending = None;
                 self.caret = None;
                 self.baseline = self
@@ -381,9 +398,17 @@ impl Engine {
         let fresh = self.baseline.as_ref().is_some_and(|b| {
             b.window == window && key.at.saturating_duration_since(b.at) < BASELINE_TTL
         });
+        self.settle = None;
+        self.stale = None;
         if !fresh {
             let caret = self.caret_in(&window).map(|c| c.rect);
+            let old = self.baseline.take();
             self.baseline = capture_area(window.rect, caret).and_then(|a| self.grab(window, a));
+            self.stale = old.filter(|o| {
+                self.baseline
+                    .as_ref()
+                    .is_some_and(|b| b.window == o.window && b.area == o.area)
+            });
         }
         if self.baseline.is_some() {
             self.pending = Some(Pending {
@@ -401,6 +426,43 @@ impl Engine {
         self.pending
             .as_ref()
             .map(|p| p.last + Duration::from_millis(TICKS_MS[p.tick]))
+            .or(self.settle)
+    }
+
+    /// 停顿后记下当前画面，作为下一次按键的“按键前”。
+    fn refresh(&mut self) {
+        self.settle = None;
+        let Some(window) = self.target() else {
+            return;
+        };
+        let show_pinyin = self.shared.config().ime_show_pinyin;
+        if self.claims.is_secure(window.pid, window.id)
+            || (!show_pinyin && window.pid.is_some_and(|p| self.claims.speaks(p)))
+            || super::atspi::blacklisted(
+                &self.shared.config(),
+                &self.screen.window_names(&window),
+            )
+            .is_some()
+        {
+            self.baseline = None;
+            return;
+        }
+        let caret = self.caret_in(&window).map(|c| c.rect);
+        self.baseline = capture_area(window.rect, caret).and_then(|a| self.grab(window, a));
+    }
+
+    /// 现截基线里没有差别时，改与停顿时的画面比较；只认紧挨光标的单次键入。
+    fn find_since_idle(&self, after: &RawBgraImage, req: Request) -> Option<Found> {
+        let stale = self.stale.as_ref()?;
+        let Outcome::Found(found) = find_typed(&stale.image, after, req) else {
+            return None;
+        };
+        let near_hint = req.hint.is_some_and(|c| {
+            let g = found.glyphs[0];
+            (g.top + g.bottom - c.rect.top - c.rect.bottom).abs() <= c.rect.height().max(12) * 2
+        });
+        (found.glyphs.len() <= req.keys.max(1) && (found.cursor.is_some() || near_hint))
+            .then_some(found)
     }
 
     /// 没找到新字：稍后重试；放弃时把最新画面留作下一次按键的“按键前”基线。
@@ -427,11 +489,17 @@ impl Engine {
                 // 下次新建基线时重新截整窗。
                 self.caret = None;
                 self.baseline = Some(latest);
+                self.stale = None;
+                self.settle = Some(Instant::now() + SETTLE_IDLE);
             }
         }
     }
 
     fn tick(&mut self) {
+        if self.pending.is_none() {
+            self.refresh();
+            return;
+        }
         let Some((first, commit, keys, preedit_only)) = self
             .pending
             .as_ref()
@@ -466,13 +534,22 @@ impl Engine {
             preedit: self.shared.config().ime_show_pinyin,
         };
         let Some(base) = &self.baseline else { return };
-        match find_typed(&base.image, &after.image, req) {
+        let mut outcome = find_typed(&base.image, &after.image, req);
+        let later = self.pending.as_ref().is_some_and(|p| p.tick >= 1);
+        if matches!(outcome, Outcome::Nothing) && later {
+            if let Some(found) = self.find_since_idle(&after.image, req) {
+                self.baseline = self.stale.take();
+                outcome = Outcome::Found(found);
+            }
+        }
+        match outcome {
             Outcome::Redraw => {
                 self.undo = None;
                 self.shared.log(format_args!("visual: skip large redraw"));
                 self.pending = None;
                 self.caret = None;
                 self.baseline = Some(after);
+                self.settle = Some(Instant::now() + SETTLE_IDLE);
             }
             Outcome::Nothing => self.give_up_or_retry(after),
             Outcome::Found(found) => {
@@ -514,6 +591,8 @@ impl Engine {
                 self.pending = None;
                 let before = self.baseline.replace(after);
                 self.undo = before.filter(|_| keys == 1);
+                self.stale = None;
+                self.settle = Some(Instant::now() + SETTLE_IDLE);
             }
         }
     }
@@ -584,6 +663,9 @@ pub(super) fn spawn(shared: Shared, claims: Claims, keys: Receiver<Key>) -> Resu
                 caret: None,
                 pending: None,
                 undo: None,
+                stale: None,
+                // 启动时已聚焦的输入框：首键就要有“按键前”画面。
+                settle: Some(Instant::now() + SETTLE_FOCUS),
             };
             loop {
                 // 空闲时完全阻塞。

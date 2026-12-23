@@ -370,6 +370,16 @@ pub(super) fn spawn_input_thread(shared: Shared, keys: Sender<Key>) -> Result<()
         }],
     )?
     .check()?;
+    // 焦点窗口变化：视觉兜底提前记下“按键前”画面。
+    let net_active_window = conn
+        .intern_atom(false, b"_NET_ACTIVE_WINDOW")?
+        .reply()?
+        .atom;
+    conn.change_window_attributes(
+        root,
+        &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    )?
+    .check()?;
     let mut controls = control_codes(&conn)?;
     let mut commands = keycodes(&conn, &KEYSYM_COMMAND)?;
     let mut table = key_table(&conn)?;
@@ -416,6 +426,12 @@ pub(super) fn spawn_input_thread(shared: Shared, keys: Sender<Key>) -> Result<()
                     Ok(Event::XinputRawKeyRelease(ev)) => {
                         held.release(ev.detail);
                         command.release(ev.detail);
+                    }
+                    Ok(Event::PropertyNotify(ev)) if ev.atom == net_active_window => {
+                        let _ = keys.try_send(Key {
+                            at: Instant::now(),
+                            kind: KeyKind::Focus,
+                        });
                     }
                     Ok(Event::MappingNotify(ev)) if ev.request != Mapping::POINTER => {
                         if let Ok(next) = control_codes(&conn) {
