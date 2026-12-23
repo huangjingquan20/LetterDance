@@ -43,7 +43,7 @@ case $CONFIG in /*) ;; *) CONFIG="${HOME:?}/.config" ;; esac
 AUTOSTART="$CONFIG/autostart/letterdance.desktop"
 # 指向本安装的自启项即使不清配置也要删掉（%、\ 等在 Exec 里有转义，用解码后比较）。
 if [ -f "$AUTOSTART" ]; then
-    exec_line=$(sed -n 's/^Exec="\(.*\)" --autostart$/\1/p' "$AUTOSTART")
+    exec_line=$(sed -n 's/^Exec=\(env \)\{0,1\}"\(.*\)" --autostart$/\2/p' "$AUTOSTART")
     exec_line=${exec_line//'%%'/'%'}
     exec_line=${exec_line//'\\\\'/'\'}
     exec_line=${exec_line//'\\'/}

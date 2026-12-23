@@ -64,6 +64,11 @@ fn exec_quote(path: &str) -> String {
         }
     }
     out.push('"');
+    // GLib 在展开 %% 之前就检查首个参数是否存在，程序路径含 % 时会拒绝整个条目；
+    // 让 env 做首个参数即可（含 = 的路径会被 env 当成赋值，不套）。
+    if path.contains('%') && !path.contains('=') {
+        out.insert_str(0, "env ");
+    }
     out
 }
 
@@ -367,7 +372,7 @@ mod tests {
             exec_quote("/usr/bin/letter_dance"),
             "\"/usr/bin/letter_dance\""
         );
-        assert_eq!(exec_quote("/a b/100%/x"), "\"/a b/100%%/x\"");
+        assert_eq!(exec_quote("/a b/100%/x"), "env \"/a b/100%%/x\"");
         assert_eq!(exec_quote("/$x"), r#""/\\$x""#);
         assert!(autostart_entry("/x").contains("Exec=\"/x\" --autostart\n"));
     }

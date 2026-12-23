@@ -49,6 +49,11 @@ exec_quote() {
             *) out+=$c ;;
         esac
     done
+    # GLib 在展开 %% 之前就检查首个参数是否存在，路径含 % 时用 env 做首个参数。
+    case $s in
+        *=*) ;;
+        *%*) printf 'env ' ;;
+    esac
     printf '"%s"' "$out"
 }
 
