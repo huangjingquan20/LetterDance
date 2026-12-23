@@ -342,19 +342,41 @@ pub fn segment_strip_from_buffer(
     }
 
     let (bg_color, _) = sample_border_background(img, inner_rel);
-    let trimmed = strip_edge_caret_bars(img, inner_rel, bg_color);
+    let mut trimmed = strip_edge_caret_bars(img, inner_rel, bg_color);
+    // 高行框可能含有字体回退带来的空行距。仅裁剪已确认的背景行，不切掉真实笔画。
+    if trimmed.height() as f32 > line_height * 1.25 {
+        let blank = |y| (trimmed.left..trimmed.right).all(|x|
+            color_distance(img.get_rgb(x, y), bg_color) < 20.0);
+        let target = line_height.ceil() as i32 + 4;
+        while trimmed.height() > target {
+            let top = blank(trimmed.top);
+            let bottom = blank(trimmed.bottom - 1);
+            if !top && !bottom { break; }
+            if top { trimmed.top += 1; }
+            if bottom && trimmed.height() > target { trimmed.bottom -= 1; }
+        }
+    }
     let w = trimmed.right - trimmed.left;
     let h = trimmed.bottom - trimmed.top;
     if w <= 0 || h <= 2 {
         return Vec::new();
     }
 
-    // 统计每一列的墨迹像素数（过滤最上和最下各 10% 行以抗部分光标干扰）
+    // 多个拉丁字母共用一条下划线或边框时，忽略贯穿采样区的边缘行。
+    // 仅改变分列依据，仍按原高度提取字形，保留点号、上伸部和下伸部。
+    let edge = if !merge_cjk_gaps && max_chars > 1 { h / 10 } else { 0 };
+    let rows: Vec<_> = (trimmed.top..trimmed.bottom)
+        .filter(|&y| {
+            (y >= trimmed.top + edge && y < trimmed.bottom - edge)
+                || (trimmed.left..trimmed.right)
+                    .any(|x| color_distance(img.get_rgb(x, y), bg_color) < 20.0)
+        })
+        .collect();
     let mut col_ink = vec![0i32; w as usize];
     for dx in 0..w {
         let x = trimmed.left + dx;
         let mut cnt = 0;
-        for y in trimmed.top..trimmed.bottom {
+        for &y in &rows {
             let rgb = img.get_rgb(x, y);
             if color_distance(rgb, bg_color) >= 20.0 {
                 cnt += 1;
@@ -398,6 +420,24 @@ pub fn segment_strip_from_buffer(
         }
     } else {
         merged = spans;
+        // 仅在确有两次按键且只找到一块宽墨迹时，按中间最淡的相邻两列切开。
+        // 抗锯齿会填满字间空列，不能直接把一个连通块等同于一个字母。
+        if max_chars == 2 && merged.len() == 1 {
+            let (left, right) = merged[0];
+            let width = right - left;
+            if width >= 8 && width as f32 >= line_height * 0.65 {
+                let margin = (width + 2) / 3;
+                let weight = |x: i32| -> i32 {
+                    rows.iter().map(|&y| color_distance(img.get_rgb(x, y), bg_color) as i32).sum()
+                };
+                let cut = (left + margin..=right - margin)
+                    .min_by_key(|&x| (weight(x - 1) + weight(x), (2 * x - left - right).abs()));
+                if let Some(x) = cut {
+                    merged[0].1 = x;
+                    merged.push((x, right));
+                }
+            }
+        }
     }
 
     // 3. 若单个连续块过宽（例如中文全角字符无空隙紧排），按典型字宽切分
@@ -529,6 +569,14 @@ pub fn diff_preedit_strip_from_buffers(
         })
         .collect();
 
+    // 候选窗与邻近控件的重绘有时只在远处增加一个小色块。
+    // 先按完整条带识别连通区，随后限定可达范围，避免截断大片变化并误认作尾字。
+    let max_reach = (line_height * 2.2).ceil().max(18.0) as i32;
+    if spans.first()?.0 - scan_left > max_reach { return None; }
+    let count = spans.windows(2)
+        .position(|pair| pair[1].0 - pair[0].1 > max_reach)
+        .map_or(spans.len(), |i| i + 1);
+    let spans = &spans[..count];
     let first_span = *spans.first()?;
     let last_span = *spans.last()?;
 
@@ -1197,6 +1245,38 @@ mod tests {
     }
 
     #[test]
+    fn rich_edit_commit_uses_measured_preedit_height_without_clipping_ink() {
+        let mut img = make_solid_img(70, 63, (255, 255, 255));
+        for y in 16..48 {
+            for x in 5..65 {
+                set_px(&mut img, x, y, (30, 30, 30));
+            }
+        }
+        let grab = ScreenRect { left: 0, top: 0, right: 70, bottom: 63 };
+        let inner = ScreenRect { left: 3, top: 3, right: 67, bottom: 60 };
+        let cells = segment_strip_from_buffer(&img, grab, inner, 36.0, 12, true, true);
+        assert_eq!(cells.len(), 2);
+        for cell in cells {
+            assert!(cell.screen_rect.height() <= 40);
+            assert!(cell.screen_rect.top <= 16 && cell.screen_rect.bottom >= 48);
+        }
+
+        // RichEdit 在英文 Space 后行高突增至 41px 时，非 CJK 单字同样只裁掉空白行，绝不裁笔画
+        let mut eng = make_solid_img(24, 51, (255, 255, 255));
+        for y in 8..31 {
+            for x in 6..16 {
+                set_px(&mut eng, x, y, (20, 20, 20));
+            }
+        }
+        let g2 = ScreenRect { left: 0, top: 0, right: 24, bottom: 51 };
+        let i2 = ScreenRect { left: 3, top: 3, right: 21, bottom: 48 };
+        let eng_cells = segment_strip_from_buffer(&eng, g2, i2, 27.0, 1, false, true);
+        assert_eq!(eng_cells.len(), 1);
+        assert!(eng_cells[0].screen_rect.height() <= 31);
+        assert!(eng_cells[0].screen_rect.top <= 8 && eng_cells[0].screen_rect.bottom >= 31);
+    }
+
+    #[test]
     fn segments_multi_char_strip() {
         let mut img = make_solid_img(44, 24, (255, 255, 255));
         // 第一个字符 [5..11]
@@ -1231,6 +1311,32 @@ mod tests {
         };
         let cells = segment_strip_from_buffer(&img, grab, inner, 18.0, 14, true, true);
         assert_eq!(cells.len(), 3);
+    }
+
+    #[test]
+    fn batched_latin_letters_separate_despite_edge_line() {
+        let mut img = make_solid_img(38, 46, (255, 255, 255));
+        for x in 3..35 {
+            set_px(&mut img, x, 42, (64, 64, 64));
+            if !(20..22).contains(&x) {
+                for y in 11..33 {
+                    set_px(&mut img, x, y, (20, 20, 20));
+                }
+            }
+        }
+        let grab = ScreenRect { left: 175, top: 288, right: 213, bottom: 334 };
+        let inner = ScreenRect { left: 3, top: 3, right: 35, bottom: 43 };
+        let cells = segment_strip_from_buffer(&img, grab, inner, 36.0, 2, false, true);
+        assert_eq!(cells.len(), 2);
+        assert_eq!(cells[0].screen_rect.right, 195);
+        assert_eq!(cells[1].screen_rect.left, 197);
+        for x in 20..22 {
+            set_px(&mut img, x, 18, (190, 190, 190));
+        }
+        let cells = segment_strip_from_buffer(&img, grab, inner, 36.0, 2, false, true);
+        assert_eq!(cells.len(), 2);
+        assert_eq!(cells[0].screen_rect.right, 196);
+        assert_eq!(cells[1].screen_rect.left, 196);
     }
 
     #[test]
@@ -1421,6 +1527,27 @@ mod tests {
         let cell_lc = extract_cell_from_buffer(&img_l_caret, grab_l, inner_lc, true).unwrap();
         assert!(cell_lc.screen_rect.right <= 200 + 8);
         assert!(cell_lc.screen_rect.right >= 200 + 6);
+    }
+
+    #[test]
+    fn preedit_ignores_distant_repaint_and_keeps_narrow_i() {
+        let before = make_solid_img(620, 50, (255,255,255));
+        let mut after = before.clone();
+        for y in 9..36 {
+            for x in 510..545 {
+                set_px(&mut after, x, y, (20,20,20));
+            }
+        }
+        let grab = ScreenRect { left: 370, top: 498, right: 990, bottom: 548 };
+        let inner = ScreenRect { left: 3, top: 3, right: 617, bottom: 47 };
+        let diff = |img: &RawBgraImage| diff_preedit_strip_from_buffers(&before, img, grab, inner, 21, 41.0, true);
+        assert!(diff(&after).is_none());
+        for y in (9..13).chain(17..38) {
+            for x in 26..30 {
+                set_px(&mut after, x, y, (20,20,20));
+            }
+        }
+        assert_eq!(diff(&after).unwrap().screen_rect.left, 396);
     }
 
     #[test]

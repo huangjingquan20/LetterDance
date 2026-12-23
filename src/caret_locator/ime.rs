@@ -48,6 +48,8 @@ pub(crate) fn classify_ime_mode(
 
 pub(super) fn query_window_message(hwnd: HWND, message: u32, wparam: WPARAM) -> Option<usize> {
     let mut result: usize = 0;
+    // 密码查询必须成功才允许采样。WinForms 正处理输入法消息时可能跨越多个帧。
+    let timeout = if message == windows::Win32::UI::Controls::EM_GETPASSWORDCHAR { 60 } else { 15 };
     // SAFETY: 只发送无指针的查询消息，限制等待时间以免阻塞定位线程。
     let sent = unsafe {
         SendMessageTimeoutW(
@@ -56,7 +58,7 @@ pub(super) fn query_window_message(hwnd: HWND, message: u32, wparam: WPARAM) -> 
             wparam,
             LPARAM(0),
             SMTO_ABORTIFHUNG | SMTO_BLOCK,
-            15,
+            timeout,
             Some(&mut result),
         )
     };

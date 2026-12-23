@@ -53,6 +53,7 @@ pub const CMD_OPEN_CONFIG: u16 = 2030;
 pub const CMD_RELOAD_CONFIG: u16 = 2031;
 pub const CMD_SYNC_UI_STATE: u16 = 2032;
 pub const CMD_TOGGLE_AUTOSTART: u16 = 2040;
+pub const CMD_TOGGLE_CAPTURE: u16 = 2041;
 pub const CMD_EXIT: u16 = 2099;
 
 /// 系统托盘与全局快捷键管理器。
@@ -148,6 +149,16 @@ impl TrayManager {
             w!("运行状态与故障诊断…"),
         )?;
 
+        append_item(
+            menu.0,
+            MF_STRING | if cfg.allow_screen_capture { MF_CHECKED } else { MF_UNCHECKED },
+            CMD_TOGGLE_CAPTURE as usize,
+            if cfg.allow_screen_capture {
+                w!("录屏与共享可见动效（已开启）")
+            } else {
+                w!("录屏与共享可见动效（已关闭）")
+            },
+        )?;
         append_separator(menu.0)?;
 
         // 子菜单：性能档位

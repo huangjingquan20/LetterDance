@@ -811,7 +811,7 @@ fn eval_remote_and_fullscreen(snap: &EnvSnapshot) -> CheckItem {
                 if snap.allow_screen_capture { "已开启" } else { "默认隔离" }
             ),
             action: None,
-            manual_steps: "若后续需要用 ToDesk / 向日葵 / OBS 录制本程序动效，可在 config.toml 中设置 allow_screen_capture = true 并重新加载配置。".to_string(),
+            manual_steps: "若后续需要用 ToDesk / 向日葵 / OBS 录制本程序动效，可直接在托盘菜单开启「录屏与共享可见动效」，或在 config.toml 中设置 allow_screen_capture = true 并重新加载配置。".to_string(),
         }
     }
 }

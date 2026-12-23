@@ -49,7 +49,9 @@ No environment setup is required to use LetterDance. If animations do not appear
 
 ### Troubleshooting (Special Cases)
 
-- **Remote Desktop / ToDesk / Sunlogin**: By default, `WDA_EXCLUDEFROMCAPTURE` hides the overlay from remote streams while showing it on the PC's physical screen. Click **允许远程/录屏画面显示动效** in the diagnostics panel (or set `allow_screen_capture = true` in `config.toml`) to make it visible remotely too.
+- **Remote Desktop / ToDesk / Sunlogin / Screen Recording**: By default, `WDA_EXCLUDEFROMCAPTURE` hides the overlay from capture streams while showing it on the physical screen. Right-click the tray icon -> **录屏与共享可见动效** (or click **允许远程/录屏画面显示动效** in Diagnostics, or set `allow_screen_capture = true` in `config.toml`) to make animations visible in recordings and remote sessions.
+- **Self-drawn Qt / WeChat windows**: LetterDance only animates when the target app exposes a verified Win32/MSAA/UIA caret or focused edit control. Some WeChat builds (e.g., 4.2.1.56 self-drawn `MMUIRenderSubWindow`) do not expose an accessible edit node on certain systems; LetterDance automatically skips retries on such windows to stay responsive.
+- **Unsigned build / Windows SmartScreen**: Current releases are not Authenticode-signed (though compiled with Control Flow Guard and valid PE CheckSum). If Windows SmartScreen warns on a downloaded copy, choose "More info -> Run anyway" or unblock the file in Properties.
 - **Security software blocking keyboard hook**: Add `letter_dance.exe` to the trust/whitelist in Windows Security, 360, Huorong, or Defender if the diagnostic panel reports `0` physical keys while typing.
 - **Elevated / Admin windows**: If typing inside an "As Administrator" terminal/editor does nothing due to Windows UIPI, click **以管理员身份重启** inside the diagnostics panel.
 
@@ -127,7 +129,9 @@ Licensed under the [MIT License](LICENSE).
 
 ### 常见问题说明
 
-- **使用 ToDesk / 向日葵 / 远程桌面帮朋友查看没看到动效**：程序默认开启 `WDA_EXCLUDEFROMCAPTURE` 防截屏隔离，因此远程端画面里会隐身而本机实体屏幕可见；在**运行状态与故障诊断…**中点击**允许远程/录屏画面显示动效**（或在 `config.toml` 设置 `allow_screen_capture = true`）即可让远程端同步看到。
+- **使用 ToDesk / 向日葵 / 远程桌面或录屏看不到动效**：程序默认开启 `WDA_EXCLUDEFROMCAPTURE` 防截屏隔离，因此录屏与远程端画面会隐身而本机实体屏幕可见；可直接右键托盘菜单开启**「录屏与共享可见动效」**，或在**运行状态与故障诊断…**中点击**允许远程/录屏画面显示动效**（或在 `config.toml` 设置 `allow_screen_capture = true`）。
+- **部分微信自绘聊天窗口无动效**：LetterDance 仅在目标控件暴露经验证的 Win32/MSAA/UIA 光标或焦点编辑框时触发动效。部分微信版本（如 4.2.1.56 主窗自绘层）在未开启无障碍编辑节点时不会暴露光标，程序会自动快速跳过探查以免拖慢输入；若系统/微信已暴露焦点编辑框（例如独立窗口或已初始化无障碍节点的主窗）则可正常触发。
+- **未数字签名与 SmartScreen 提示**：当前发布包已启用 CFG 防护与 PE 校验和，但暂未配置商业代码签名证书。通过浏览器下载首次运行若出现 Windows SmartScreen 提示，可点击「更多信息 -> 仍要运行」或在文件属性中勾选「解除锁定」。
 - **部分游戏或高权限管理员窗口没动画**：如仅在以管理员身份运行的终端/编辑器里无动效，请在诊断窗点击**以管理员身份重启**；如被 360 / 火绒 / 电脑管家拦截全局键盘钩子，请将 `letter_dance.exe` 加入安全软件信任区。
 
 ### 从源码编译（仅限开发者二次开发，普通用户无需查看或安装下列工具）

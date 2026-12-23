@@ -757,6 +757,15 @@ fn drain_overlay_commands(ctx: &Rc<RefCell<AppContext>>, cmd_rx: &Receiver<Overl
 
 fn dispatch_menu_command(rc: &Rc<RefCell<AppContext>>, cmd_id: u16) -> bool {
     match cmd_id {
+        tray::CMD_TOGGLE_CAPTURE => {
+            let mut app = rc.borrow_mut();
+            {
+                let mut cfg = app.config.write().expect("config lock poisoned");
+                cfg.allow_screen_capture = !cfg.allow_screen_capture;
+                let _ = cfg.save_to(&app.config_path);
+            }
+            app.sync_ui_from_memory();
+        }
         CMD_TOGGLE_ENABLED => rc.borrow_mut().toggle_enabled(),
         CMD_OPEN_SETTINGS => {
             // 先释放 `AppContext` 借用后再创建/置前设置窗口，防止 `WM_ACTIVATE`/`WM_KILLFOCUS` 同步回流触发 `RefCell` 重入崩溃。

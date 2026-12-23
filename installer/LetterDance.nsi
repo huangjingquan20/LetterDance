@@ -27,6 +27,9 @@ ManifestDPIAware true
 
 Name "LetterDance"
 OutFile "${OUT_FILE}"
+; NSIS 会在链接后追加压缩数据，安装器与卸载器各自在最终写入后计算 PE 校验和。
+!uninstfinalize 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "..\scripts\set-pe-checksum.ps1" "%1"' = 0
+!finalize 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "..\scripts\set-pe-checksum.ps1" "%1"' = 0
 InstallDir "$LOCALAPPDATA\Programs\LetterDance"
 InstallDirRegKey HKCU "Software\LetterDance" "InstallDir"
 RequestExecutionLevel user
@@ -241,7 +244,7 @@ inst_retry_close:
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LetterDance" '"$INSTDIR\letter_dance.exe" --autostart'
   ${EndIf}
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LetterDance" "DisplayName" "LetterDance"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LetterDance" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LetterDance" "DisplayVersion" "${VI_VER}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LetterDance" "Publisher" "LetterDance"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LetterDance" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LetterDance" "DisplayIcon" "$INSTDIR\letter_dance.exe,0"

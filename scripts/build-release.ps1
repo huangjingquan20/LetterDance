@@ -77,6 +77,11 @@ function Inspect-PeBinary {
         throw "目标可执行文件不是 64 位 PE32+ (Magic=0x$($magic.ToString('X')))"
     }
     $subsystem = [BitConverter]::ToUInt16($bytes, $opt + 68)
+    $checksum = [BitConverter]::ToUInt32($bytes, $opt + 64)
+    $dllFlags = [BitConverter]::ToUInt16($bytes, $opt + 70)
+    if ($checksum -eq 0 -or ($dllFlags -band 0x4000) -eq 0) {
+        throw "主程序缺少 PE 校验和或 CFG 标志，请检查 MSVC 链接参数"
+    }
     $importRva = [BitConverter]::ToUInt32($bytes, $opt + 120)
     $resourceRva = [BitConverter]::ToUInt32($bytes, $opt + 128)
     $delayImportRva = [BitConverter]::ToUInt32($bytes, $opt + 216)
@@ -250,7 +255,7 @@ try {
     Write-Host "[4/6] 编译 NSIS 标准安装包 -> $setupOut" -ForegroundColor Cyan
     $makensis = Find-MakeNsis
     $iconFull = (Resolve-Path "assets\letter_dance.ico").Path
-    & $makensis /INPUTCHARSET UTF8 "/DVERSION=$CleanVer" "/DVI_VER=$ViVer" "/DEXE_FILE=$exeSrc" "/DICON_FILE=$iconFull" "/DOUT_FILE=$setupOut" "installer\LetterDance.nsi"
+    & $makensis /INPUTCHARSET UTF8 "/DVERSION=$($verInfo.ProductVersion)" "/DVI_VER=$ViVer" "/DEXE_FILE=$exeSrc" "/DICON_FILE=$iconFull" "/DOUT_FILE=$setupOut" "installer\LetterDance.nsi"
     if ($LASTEXITCODE -ne 0) { throw "makensis 编译失败 (退出码 $LASTEXITCODE)" }
     $setupVer = (Get-Item -LiteralPath $setupOut).VersionInfo
     if ($setupVer.ProductName -ne "LetterDance" -or $setupVer.FileVersion -ne $ViVer) {
