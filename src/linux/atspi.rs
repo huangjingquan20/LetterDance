@@ -1,0 +1,541 @@
+//! 通过 AT-SPI2 监听“可编辑控件插入了哪些字符、它们画在屏幕哪里”。
+//!
+//! 读取线程只做过滤和搬运；定位线程按“事件到达时刻”安排截图，
+//! 因此连续快速输入时等待时间不会累积。
+
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde::de::DeserializeOwned;
+use zbus::blocking::{connection, Connection, MessageIterator, Proxy};
+use zbus::message::Type;
+use zbus::zvariant::{self, DynamicType, OwnedObjectPath, OwnedValue, Value};
+use zbus::MatchRule;
+
+use super::{geometry, x11, BoxError, Msg, Shared};
+use crate::capture::{extract_cell_from_buffer, ScreenRect};
+use crate::config::Config;
+use crate::events::SpawnGlyphEvent;
+
+const IF_ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
+const IF_COMPONENT: &str = "org.a11y.atspi.Component";
+const IF_TEXT: &str = "org.a11y.atspi.Text";
+const IF_EVENT: &str = "org.a11y.atspi.Event.Object";
+const ROLE_PASSWORD_TEXT: u32 = 40;
+const ROLE_APPLICATION: u32 = 75;
+const STATE_FOCUSED: u32 = 12;
+const COORD_SCREEN: u32 = 0;
+const COORD_WINDOW: u32 = 1;
+/// 按键与文字落盘之间允许的最大间隔（覆盖输入法候选上屏的处理时间）。
+const KEY_GATE: Duration = Duration::from_millis(700);
+/// 首次截图前给目标程序的绘制时间：行尾追加 / 行中插入（旧字仍在原位，需多等一帧）。
+const PAINT_APPEND: Duration = Duration::from_millis(18);
+const PAINT_INSERT: Duration = Duration::from_millis(35);
+const PAINT_RETRY: Duration = Duration::from_millis(8);
+const PAINT_DEADLINE: Duration = Duration::from_millis(100);
+/// 排队超过这个时间的事件已经没有动画意义。
+const STALE: Duration = Duration::from_millis(250);
+/// 目标程序卡死时，单次 D-Bus 调用最多等多久。
+const CALL_TIMEOUT: Duration = Duration::from_millis(300);
+const QUEUE: usize = 32;
+const APP_CACHE: usize = 32;
+const PAD: i32 = 3;
+
+fn a11y_connection() -> zbus::Result<Connection> {
+    let session = Connection::session()?;
+    let bus = Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus")?;
+    let address: String = bus.call("GetAddress", &())?;
+    // 通知 Chromium / Qt / GTK 等程序开启无障碍支持。
+    let status = Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Status")?;
+    let _ = status.set_property("IsEnabled", true);
+    connection::Builder::address(address.as_str())?
+        .method_timeout(CALL_TIMEOUT)
+        .build()
+}
+
+/// 开机自启时无障碍总线可能比我们晚就绪，重试几秒。
+fn a11y_connection_with_retry() -> zbus::Result<Connection> {
+    let mut attempt = 0;
+    loop {
+        match a11y_connection() {
+            Ok(conn) => return Ok(conn),
+            Err(err) if attempt >= 10 => return Err(err),
+            Err(_) => std::thread::sleep(Duration::from_millis(500)),
+        }
+        attempt += 1;
+    }
+}
+
+pub(super) fn probe() -> Result<String, String> {
+    a11y_connection()
+        .map(|_| "无障碍总线可用".to_string())
+        .map_err(|e| format!("无法连接无障碍总线（请安装 at-spi2-core 并在桌面会话内运行）: {e}"))
+}
+
+struct TextInsert {
+    sender: String,
+    path: OwnedObjectPath,
+    offset: i32,
+    text: String,
+    received: Instant,
+    generation: u64,
+}
+
+pub(super) fn spawn(shared: Shared) -> Result<(), BoxError> {
+    let conn = a11y_connection_with_retry()
+        .map_err(|e| format!("无法连接无障碍总线（请安装 at-spi2-core）: {e}"))?;
+    let screen = x11::Screen::new()?;
+    let rule = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .interface(IF_EVENT)?
+        .member("TextChanged")?
+        .build();
+    let signals = MessageIterator::for_match_rule(rule, &conn, Some(1024))?;
+    let registry = Proxy::new(
+        &conn,
+        "org.a11y.atspi.Registry",
+        "/org/a11y/atspi/registry",
+        "org.a11y.atspi.Registry",
+    )?;
+    registry.call::<_, _, ()>("RegisterEvent", &("object:text-changed",))?;
+
+    let (tx, rx) = crossbeam_channel::bounded::<TextInsert>(QUEUE);
+    let reader = shared.clone();
+    std::thread::Builder::new()
+        .name("atspi-read".into())
+        .spawn(move || {
+            for message in signals {
+                let Ok(message) = message else { break };
+                let header = message.header();
+                let (Some(sender), Some(path)) = (header.sender(), header.path()) else {
+                    continue;
+                };
+                let body = message.body();
+                // 标准签名为 siiva{sv}；部分实现末尾是 (so)，按动态结构解析两者。
+                let Ok(fields) = body.deserialize::<zvariant::Structure<'_>>() else {
+                    continue;
+                };
+                let [Value::Str(kind), Value::I32(offset), Value::I32(_), value, ..] =
+                    fields.fields()
+                else {
+                    continue;
+                };
+                if kind.as_str().starts_with("delete") {
+                    if reader.key_within(KEY_GATE) {
+                        // 代次递增：删除之前排队、尚未定位完的插入一律作废。
+                        reader.generation.fetch_add(1, Ordering::SeqCst);
+                        let _ = reader.tx.send(Msg::CancelAll);
+                    }
+                    continue;
+                }
+                if !kind.as_str().starts_with("insert") {
+                    continue;
+                }
+                let text = match value {
+                    Value::Str(s) => s.as_str(),
+                    Value::Value(inner) => match inner.as_ref() {
+                        Value::Str(s) => s.as_str(),
+                        _ => continue,
+                    },
+                    _ => continue,
+                };
+                // 在事件到达时就判定按键门控，排队时间不计入。
+                if !reader.key_within(KEY_GATE) {
+                    reader.log(format_args!("skip: no recent physical key"));
+                    continue;
+                }
+                if reader.last_key_was_shortcut() {
+                    reader.log(format_args!(
+                        "skip: inserted by a Ctrl shortcut (paste/undo)"
+                    ));
+                    continue;
+                }
+                let count = text.chars().take(geometry::MAX_INSERT_CHARS + 1).count();
+                if count == 0 || count > geometry::MAX_INSERT_CHARS || *offset < 0 {
+                    reader.log(format_args!("skip: bulk insert ignored"));
+                    continue;
+                }
+                reader.log(format_args!("rx "));
+                let insert = TextInsert {
+                    sender: sender.to_string(),
+                    path: path.to_owned().into(),
+                    offset: *offset,
+                    text: text.to_owned(),
+                    received: Instant::now(),
+                    generation: reader.generation.load(Ordering::SeqCst),
+                };
+                if tx.try_send(insert).is_err() {
+                    reader.log(format_args!("skip: queue full"));
+                }
+            }
+            eprintln!("无障碍总线连接已断开");
+            let _ = reader.tx.send(Msg::Quit);
+        })?;
+
+    std::thread::Builder::new()
+        .name("atspi-locate".into())
+        .spawn(move || {
+            let mut locator = Locator {
+                conn,
+                screen,
+                shared,
+                apps: HashMap::new(),
+            };
+            for insert in rx {
+                if let Err(reason) = locator.handle(&insert) {
+                    locator.shared.log(format_args!("skip: {reason}"));
+                }
+            }
+        })?;
+    Ok(())
+}
+
+struct AppInfo {
+    /// 小写的应用名 / 进程名 / 可执行文件名。
+    names: Vec<String>,
+    scale: Option<i32>,
+}
+
+struct Locator {
+    conn: Connection,
+    screen: x11::Screen,
+    shared: Shared,
+    apps: HashMap<String, AppInfo>,
+}
+
+impl Locator {
+    fn call<B, R>(
+        &self,
+        dest: &str,
+        path: &str,
+        iface: &str,
+        method: &str,
+        body: &B,
+    ) -> Result<R, String>
+    where
+        B: serde::ser::Serialize + DynamicType,
+        R: DeserializeOwned + zvariant::Type,
+    {
+        self.conn
+            .call_method(Some(dest), path, Some(iface), method, body)
+            .and_then(|m| m.body().deserialize::<R>())
+            .map_err(|e| format!("{method}: {e}"))
+    }
+
+    fn property(
+        &self,
+        dest: &str,
+        path: &str,
+        iface: &str,
+        name: &str,
+    ) -> Result<OwnedValue, String> {
+        self.call(
+            dest,
+            path,
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            &(iface, name),
+        )
+    }
+
+    fn app(&mut self, sender: &str, path: &str) -> &AppInfo {
+        if !self.apps.contains_key(sender) {
+            if self.apps.len() >= APP_CACHE {
+                self.apps.clear();
+            }
+            let names = self.app_names(sender, path);
+            self.apps
+                .insert(sender.to_owned(), AppInfo { names, scale: None });
+        }
+        &self.apps[sender]
+    }
+
+    fn app_names(&self, sender: &str, path: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        let app: Result<(String, OwnedObjectPath), _> =
+            self.call(sender, path, IF_ACCESSIBLE, "GetApplication", &());
+        if let Ok((dest, app_path)) = app {
+            if let Ok(name) = self.property(&dest, app_path.as_str(), IF_ACCESSIBLE, "Name") {
+                names.extend(String::try_from(name).ok());
+            }
+        }
+        let pid: Result<u32, _> = self.call(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "GetConnectionUnixProcessID",
+            &(sender,),
+        );
+        if let Ok(pid) = pid {
+            names.extend(std::fs::read_to_string(format!("/proc/{pid}/comm")).ok());
+            if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+                names.extend(exe.file_name().map(|n| n.to_string_lossy().into_owned()));
+            }
+        }
+        for n in &mut names {
+            *n = n.trim().to_lowercase();
+        }
+        names.retain(|n| !n.is_empty());
+        names.dedup();
+        names
+    }
+
+    /// 顶层窗口（父节点是 application 的那一层）的无障碍尺寸，与 X11 尺寸比较得出缩放倍数。
+    fn measure_scale(&self, sender: &str, path: &str) -> Option<i32> {
+        let mut current = path.to_owned();
+        for _ in 0..32 {
+            let parent = Value::from(
+                self.property(sender, &current, IF_ACCESSIBLE, "Parent")
+                    .ok()?,
+            );
+            let Value::Structure(s) = parent else {
+                return None;
+            };
+            let [Value::Str(dest), Value::ObjectPath(next)] = s.fields() else {
+                return None;
+            };
+            let role: u32 = self
+                .call(dest.as_str(), next.as_str(), IF_ACCESSIBLE, "GetRole", &())
+                .ok()?;
+            if role == ROLE_APPLICATION {
+                let (extents,): ((i32, i32, i32, i32),) = self
+                    .call(
+                        sender,
+                        &current,
+                        IF_COMPONENT,
+                        "GetExtents",
+                        &(COORD_SCREEN,),
+                    )
+                    .ok()?;
+                let (_, _, w, h) = self.screen.active_window_rect()?;
+                return Some(geometry::integer_scale((w, h), (extents.2, extents.3)));
+            }
+            current = next.as_str().to_owned();
+        }
+        None
+    }
+
+    fn handle(&mut self, insert: &TextInsert) -> Result<(), String> {
+        self.shared.reload_if_changed();
+        let cfg = self.shared.config();
+        if !self.shared.enabled.load(Ordering::Relaxed) {
+            return Err("disabled".into());
+        }
+        if insert.received.elapsed() > STALE {
+            return Err("stale event".into());
+        }
+        let chars = geometry::visible_chars(insert.offset, &insert.text);
+        if chars.is_empty() {
+            return Err("nothing visible to animate".into());
+        }
+        let (dest, path) = (insert.sender.as_str(), insert.path.as_str());
+        let role: u32 = self.call(dest, path, IF_ACCESSIBLE, "GetRole", &())?;
+        if role == ROLE_PASSWORD_TEXT || geometry::looks_masked(&insert.text) {
+            return Err("password field".into());
+        }
+        let states: Vec<u32> = self.call(dest, path, IF_ACCESSIBLE, "GetState", &())?;
+        if states
+            .first()
+            .is_none_or(|bits| bits & (1 << STATE_FOCUSED) == 0)
+        {
+            return Err(format!("widget not focused (role {role})"));
+        }
+        if let Some(app) = blacklisted(&cfg, &self.app(dest, path).names) {
+            return Err(format!("blacklisted app {app}"));
+        }
+        if cfg.auto_disable_fullscreen && self.screen.active_window_is_fullscreen() {
+            return Err("fullscreen window".into());
+        }
+        // 键入的文字末尾紧挨光标；离光标很远的插入是程序输出（终端回显、聊天消息等）。
+        let count = insert.text.chars().count() as i32;
+        let end = insert.offset.saturating_add(count);
+        if let Ok(caret) = self
+            .property(dest, path, IF_TEXT, "CaretOffset")
+            .and_then(|v| i32::try_from(v).map_err(|e| e.to_string()))
+        {
+            if caret >= 0 && !(end..=end.saturating_add(8)).contains(&caret) {
+                return Err("insert is not at the caret".into());
+            }
+        }
+        let total = self
+            .property(dest, path, IF_TEXT, "CharacterCount")
+            .ok()
+            .and_then(|v| i32::try_from(v).ok())
+            .unwrap_or(end);
+
+        let scale = match self.apps.get(dest).and_then(|a| a.scale) {
+            Some(s) => s,
+            None => {
+                let measured = self.measure_scale(dest, path);
+                if let Some(app) = self.apps.get_mut(dest) {
+                    app.scale = measured;
+                }
+                measured.unwrap_or(1)
+            }
+        };
+
+        let first_try = if total > end {
+            PAINT_INSERT
+        } else {
+            PAINT_APPEND
+        };
+        std::thread::sleep(first_try.saturating_sub(insert.received.elapsed()));
+
+        let screen_size = self.screen.size().ok_or("screen size unavailable")?;
+        let mut events = Vec::with_capacity(chars.len());
+        let mut pending = chars;
+        loop {
+            let mut missed = Vec::new();
+            for &(offset, ch) in &pending {
+                match self.locate(insert, &cfg, offset, scale, screen_size)? {
+                    Some(event) => events.push(event),
+                    None => missed.push((offset, ch)),
+                }
+            }
+            if missed.is_empty() || insert.received.elapsed() >= PAINT_DEADLINE {
+                break;
+            }
+            pending = missed;
+            std::thread::sleep(PAINT_RETRY);
+        }
+        if events.is_empty() {
+            return Err("nothing visible to animate".into());
+        }
+        events.sort_by_key(|e| (e.screen_rect.top, e.screen_rect.left));
+        self.shared.log(format_args!(
+            "spawn role={role} inserted={count} scale={scale} masked={} glyphs={} first_rect=({},{})",
+            events.iter().filter(|e| e.use_bg_mask).count(),
+            events.len(),
+            events[0].screen_rect.left,
+            events[0].screen_rect.top
+        ));
+        let _ = self.shared.tx.send(Msg::Spawn {
+            events,
+            is_ime_commit: count > 1,
+            generation: insert.generation,
+        });
+        Ok(())
+    }
+
+    /// 定位并截取一个字符；`Ok(None)` 表示还没画出来或不可见。
+    fn locate(
+        &self,
+        insert: &TextInsert,
+        cfg: &Config,
+        offset: i32,
+        scale: i32,
+        screen_size: (i32, i32),
+    ) -> Result<Option<SpawnGlyphEvent>, String> {
+        let coord = if scale > 1 {
+            COORD_WINDOW
+        } else {
+            COORD_SCREEN
+        };
+        let (x, y, w, h): (i32, i32, i32, i32) = self.call(
+            &insert.sender,
+            insert.path.as_str(),
+            IF_TEXT,
+            "GetCharacterExtents",
+            &(offset, coord),
+        )?;
+        let Some(mut rect) = geometry::char_rect(x, y, w, h) else {
+            return Ok(None);
+        };
+        if scale > 1 {
+            // GTK3 HiDPI：窗口内逻辑坐标 × 倍数 + X11 客户区原点。
+            let Some((ox, oy, _, _)) = self.screen.active_window_rect() else {
+                return Ok(None);
+            };
+            rect = ScreenRect {
+                left: ox.saturating_add(rect.left.saturating_mul(scale)),
+                top: oy.saturating_add(rect.top.saturating_mul(scale)),
+                right: ox.saturating_add(rect.right.saturating_mul(scale)),
+                bottom: oy.saturating_add(rect.bottom.saturating_mul(scale)),
+            };
+        }
+        let Some((grab, inner)) = geometry::clip_grab(rect, PAD, screen_size.0, screen_size.1)
+        else {
+            return Ok(None);
+        };
+        let Some(img) = self.screen.capture(grab) else {
+            return Ok(None);
+        };
+        let Some(cell) = extract_cell_from_buffer(&img, grab, inner, cfg.enable_bg_mask) else {
+            return Ok(None);
+        };
+        // 共用算法按“外缘 3px”判断能否遮罩；GTK 的紧凑排版里外缘常含光标或相邻字符，
+        // 会误判为复杂背景。这里改看字符格内部背景是否占多数。
+        let use_bg_mask =
+            cfg.enable_bg_mask && geometry::background_dominates(&img, inner, cell.bg_color);
+        let local = ScreenRect {
+            left: cell.screen_rect.left - grab.left,
+            top: cell.screen_rect.top - grab.top,
+            right: cell.screen_rect.right - grab.left,
+            bottom: cell.screen_rect.bottom - grab.top,
+        };
+        let glyph = if use_bg_mask {
+            geometry::unmix_glyph(&img, local, cell.bg_color)
+                .map(Arc::new)
+                .or(cell.glyph)
+        } else {
+            cell.glyph
+        };
+        let fg = cell.fg_color;
+        Ok(Some(SpawnGlyphEvent {
+            screen_rect: cell.screen_rect,
+            dpi_scale: scale as f32,
+            bg_color: cell.bg_color,
+            use_bg_mask,
+            captured_glyph: glyph,
+            fallback_char: None,
+            fallback_fg_color: (
+                f32::from(fg.0) / 255.0,
+                f32::from(fg.1) / 255.0,
+                f32::from(fg.2) / 255.0,
+            ),
+            delay_ms: 0,
+        }))
+    }
+}
+
+/// 黑名单条目可写 `keepassxc` 或 Windows 风格的 `keepassxc.exe`，不区分大小写。
+fn blacklisted<'a>(cfg: &Config, names: &'a [String]) -> Option<&'a str> {
+    names
+        .iter()
+        .find(|n| cfg.is_process_blacklisted(n) || cfg.is_process_blacklisted(&format!("{n}.exe")))
+        .map(String::as_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blacklist_matches_any_identity_with_or_without_exe_suffix() {
+        let cfg = Config {
+            blacklist_processes: vec![
+                "Mousepad".into(),
+                " keepassxc.exe ".into(),
+                "google chrome".into(),
+            ],
+            ..Config::default()
+        };
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(blacklisted(&cfg, &names(&["mousepad"])), Some("mousepad"));
+        assert_eq!(
+            blacklisted(&cfg, &names(&["x", "keepassxc"])),
+            Some("keepassxc")
+        );
+        assert_eq!(
+            blacklisted(&cfg, &names(&["google chrome", "chrome"])),
+            Some("google chrome")
+        );
+        assert_eq!(
+            blacklisted(&cfg, &names(&["xfce4-terminal", "mousepad2"])),
+            None
+        );
+        assert_eq!(blacklisted(&cfg, &[]), None);
+    }
+}

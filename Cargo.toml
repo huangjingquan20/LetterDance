@@ -3,14 +3,15 @@ name = "letter_dance"
 version = "0.1.1"
 edition = "2021"
 license = "MIT"
-description = "轻量级 Windows 系统托盘全系统打字文字上浮与抖动动效工具"
+rust-version = "1.85"
+description = "轻量级系统托盘全系统打字文字上浮与抖动动效工具（Windows / Linux X11）"
 
 [dependencies]
 crossbeam-channel = "0.5"
 serde = { version = "1.0", features = ["derive"] }
 toml = "0.8"
 
-[dependencies.windows]
+[target.'cfg(windows)'.dependencies.windows]
 version = "0.58"
 features = [
     "Foundation_Numerics",
@@ -35,6 +36,12 @@ features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", features = ["shape", "xinput"] }
+zbus = "5"
+signal-hook = "0.3"
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
 
 [profile.release]
 opt-level = 3

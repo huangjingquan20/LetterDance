@@ -11,8 +11,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{BitBlt, SRCCOPY};
 
+#[cfg(windows)]
 use crate::win_raii::{LayeredSurface, ScreenDcGuard};
 
 /// 屏幕物理像素包围盒（完整支持多显示器负坐标）。
@@ -126,6 +128,7 @@ pub(crate) fn inspect_entry_changes(img: &RawBgraImage, before: Option<&RawBgraI
     EntryFrame::Caret(ScreenRect { left, top, right, bottom })
 }
 
+#[cfg(windows)]
 /// 从物理屏幕截取指定矩形区域（`SRCCOPY` 不带 `CAPTUREBLT`，自动忽略自身 `WS_EX_LAYERED` 浮层）。
 pub fn capture_screen_bgra(rect: ScreenRect) -> Option<RawBgraImage> {
     let w = rect.right - rect.left;
@@ -165,6 +168,7 @@ pub fn capture_screen_bgra(rect: ScreenRect) -> Option<RawBgraImage> {
     })
 }
 
+#[cfg(windows)]
 /// 抓取单个字符精确矩形及其外缘背景，剥离可能紧邻的光标竖线后提取原生字形纹理。
 pub fn capture_single_char_cell(char_rect: ScreenRect, enable_bg_mask: bool) -> Option<CapturedCell> {
     let pad = 3i32;
@@ -186,6 +190,7 @@ pub fn capture_single_char_cell(char_rect: ScreenRect, enable_bg_mask: bool) -> 
     extract_cell_inner(&img, grab_rect, inner_rel, enable_bg_mask, false)
 }
 
+#[cfg(windows)]
 /// 抓取一段横跨多个新字符的条带区域（如密码框原生圆点或微信/经典编辑框连续上屏），
 /// 按列墨迹投影与字宽估计自动切分为多个独立字符单元（最多保留最后 `max_chars` 个）。
 pub fn capture_and_segment_strip(

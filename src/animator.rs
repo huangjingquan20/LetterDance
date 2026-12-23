@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::capture::{CapturedGlyph, ScreenRect};
-use crate::caret_locator::SpawnGlyphEvent;
+use crate::events::SpawnGlyphEvent;
 use crate::config::{Config, MAX_CONCURRENT_GLYPHS, MAX_IME_COMMIT_GLYPHS};
 
 /// 单帧求解后的粒子渲染快照。
@@ -135,6 +135,8 @@ pub struct Animator {
     particles: Vec<Particle>,
     recent_rects: VecDeque<(ScreenRect, Instant)>,
     next_id: u64,
+    /// 是否按屏幕位置拒绝近期重复字符（Windows 靠画面差分定位时需要）。
+    position_history: bool,
 }
 
 impl Animator {
@@ -143,7 +145,14 @@ impl Animator {
             particles: Vec::with_capacity(MAX_CONCURRENT_GLYPHS),
             recent_rects: VecDeque::with_capacity(RECENT_RECT_CAP),
             next_id: 1,
+            position_history: true,
         }
+    }
+
+    /// 关闭后，同一位置的新字符会替换旧粒子而不是被忽略（事件来源可靠时使用）。
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn set_position_history(&mut self, on: bool) {
+        self.position_history = on;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -223,16 +232,21 @@ impl Animator {
 
         for (idx, ev) in kept.iter().enumerate() {
             // 禁止重入重启已经在播或 30s 内打完的同一字符矩形，彻底杜绝打完的字再次被渲染
-            let overlaps_active = self
-                .particles
-                .iter()
-                .any(|p| rects_substantially_overlap(p.screen_rect, ev.screen_rect));
-            let overlaps_recent = self
-                .recent_rects
-                .iter()
-                .any(|&(r, _)| rects_substantially_overlap(r, ev.screen_rect));
-            if overlaps_active || overlaps_recent {
-                continue;
+            if self.position_history {
+                let overlaps_active = self
+                    .particles
+                    .iter()
+                    .any(|p| rects_substantially_overlap(p.screen_rect, ev.screen_rect));
+                let overlaps_recent = self
+                    .recent_rects
+                    .iter()
+                    .any(|&(r, _)| rects_substantially_overlap(r, ev.screen_rect));
+                if overlaps_active || overlaps_recent {
+                    continue;
+                }
+            } else {
+                // 只有完全同一格才算替换；相邻窄字符（il|.）不能互相吞掉。
+                self.particles.retain(|p| p.screen_rect != ev.screen_rect);
             }
 
             while self.particles.len() >= max_cap {
@@ -382,6 +396,7 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
     use std::time::Duration;
@@ -690,5 +705,61 @@ mod bug_proofs {
             .filter_map(|s| s.fallback_char)
             .collect();
         assert_eq!(active, vec!['上', '你'], "残留拼音 'n' 必须被清除且上一行 '上' 保留");
+    }
+}
+
+#[cfg(test)]
+mod event_source_tests {
+    use super::*;
+
+    fn event(left: i32, width: i32) -> SpawnGlyphEvent {
+        SpawnGlyphEvent {
+            screen_rect: ScreenRect { left, top: 20, right: left + width, bottom: 36 },
+            dpi_scale: 1.0,
+            bg_color: (255, 255, 255),
+            use_bg_mask: true,
+            captured_glyph: None,
+            fallback_char: Some('i'),
+            fallback_fg_color: (0.0, 0.0, 0.0),
+            delay_ms: 0,
+        }
+    }
+
+    fn animator() -> Animator {
+        let mut a = Animator::new();
+        a.set_position_history(false);
+        a
+    }
+
+    #[test]
+    fn retyping_at_the_same_spot_animates_again() {
+        let (mut a, cfg, t) = (animator(), Config::default(), Instant::now());
+        a.spawn_batch(vec![event(8, 9)], false, &cfg, t);
+        a.spawn_batch(vec![event(8, 9)], false, &cfg, t + Duration::from_secs(1));
+        assert_eq!(a.active_count(), 1);
+        a.spawn_batch(vec![event(8, 9)], false, &cfg, t + Duration::from_secs(1));
+        assert_eq!(a.active_count(), 1, "same cell replaces instead of stacking");
+    }
+
+    #[test]
+    fn adjacent_narrow_glyphs_are_not_merged() {
+        let (mut a, cfg, t) = (animator(), Config::default(), Instant::now());
+        for left in [8, 11, 14] {
+            a.spawn_batch(vec![event(left, 3)], false, &cfg, t);
+        }
+        assert_eq!(a.active_count(), 3);
+    }
+
+    #[test]
+    fn rapid_bursts_stay_bounded() {
+        let (mut a, cfg, t) = (animator(), Config::default(), Instant::now());
+        for i in 0..5000 {
+            a.spawn_batch(vec![event(i % 700 * 9, 9)], false, &cfg, t);
+            assert!(a.active_count() <= MAX_CONCURRENT_GLYPHS);
+        }
+        a.spawn_batch((0..100).map(|i| event(i * 20, 18)).collect(), true, &cfg, t);
+        assert!(a.active_count() <= MAX_IME_COMMIT_GLYPHS);
+        a.spawn_batch(vec![event(-4000, 9)], false, &cfg, t);
+        assert_eq!(a.active_count(), 1);
     }
 }

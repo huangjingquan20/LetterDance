@@ -8,6 +8,26 @@
 
 ---
 
+## Linux (X11，实验性)
+
+需要 X11 会话（不支持 Wayland）和 `at-spi2-core`。建议开启合成器；没有合成器时自动改用窗口形状裁剪，运行中开关合成器会自动切换。
+
+```bash
+./scripts/build-linux.sh                       # 需要 Rust 1.85+
+sudo apt install ./dist/letterdance_*_amd64.deb
+letter_dance --diagnose                        # 检查会话 / X11 / 无障碍总线 / 托盘 / 配置
+letter_dance                                   # 排查问题时加 --debug
+```
+
+- 配置文件：`~/.config/letterdance/config.toml`，保存后下一次输入时自动生效（也可发送 `SIGHUP`）。文件有语法错误时启动用默认值并给出警告；运行中改错则保留上一份有效配置。
+- 暂停/恢复：托盘菜单或 `Ctrl+Alt+Shift+K`。
+- 已实测：GTK3 编辑框（Mousepad）、VTE 终端（xfce4-terminal）、Chrome（需加 `--force-renderer-accessibility`）、IBus 中文输入法；支持 2 倍 HiDPI（`GDK_SCALE=2`）。
+- 不支持：Wayland、GTK4 控件（不提供屏幕坐标，安全跳过）、xterm 等没有无障碍接口的程序。
+- 隐私：完全本地运行，不联网。只用按键事件判断“刚刚有没有按键、是否按住 Ctrl、是否为删除键”，不记录按了什么字符；密码框和黑名单程序会跳过。
+- Linux 版没有参数设置 / 故障诊断窗口，请直接编辑配置文件。
+
+---
+
 ## English
 
 ### What is LetterDance?

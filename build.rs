@@ -274,7 +274,7 @@ fn encode_utf16_nul(s: &str) -> Vec<u8> {
 }
 
 fn pad4(buf: &mut Vec<u8>) {
-    while !buf.len().is_multiple_of(4) {
+    while buf.len() % 4 != 0 {
         buf.push(0);
     }
 }

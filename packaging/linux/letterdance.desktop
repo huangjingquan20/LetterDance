@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=LetterDance
+Comment=Typing animation overlay
+Comment[zh_CN]=打字字符上浮动效
+Exec=letter_dance
+Icon=input-keyboard
+Terminal=false
+Categories=Utility;

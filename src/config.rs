@@ -6,15 +6,20 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
 use windows::core::{w, PCWSTR};
+#[cfg(windows)]
 use windows::Win32::System::Registry::{
     RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY_CURRENT_USER,
     KEY_READ, KEY_WRITE, REG_SZ,
 };
 
+#[cfg(windows)]
 use crate::win_raii::OwnedRegKey;
 
+#[cfg(windows)]
 const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+#[cfg(windows)]
 const RUN_VALUE_NAME: PCWSTR = w!("LetterDance");
 const CURRENT_CONFIG_VERSION: u32 = 6;
 
@@ -137,6 +142,16 @@ impl Config {
                 }
             }
         }
+        #[cfg(not(windows))]
+        {
+            let base = std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+            if let Some(base) = base {
+                return base.join("letterdance").join("config.toml");
+            }
+        }
         if let Ok(appdata) = std::env::var("APPDATA") {
             return PathBuf::from(appdata).join("LetterDance").join("config.toml");
         }
@@ -242,7 +257,7 @@ impl Config {
             }
         }
         let body = toml::to_string_pretty(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            .map_err(std::io::Error::other)?;
         let header = "# LetterDance 配置文件（纯本地运行，修改后可通过托盘菜单「重新加载配置」立即生效）\n\
                       # performance_tier 可选: \"high\" | \"balanced\" | \"eco\"\n\
                       # 未检测到有效光标时不播放动画。\n\n";
@@ -276,6 +291,7 @@ pub fn parse_hex_rgb(raw: &str) -> Option<(f32, f32, f32)> {
     Some((r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0))
 }
 
+#[cfg(windows)]
 /// 查询当前用户的开机自启注册表项是否已启用。
 pub fn is_autostart_enabled() -> bool {
     let mut hkey = Default::default();
@@ -292,6 +308,7 @@ pub fn is_autostart_enabled() -> bool {
     query.is_ok() && data_size > 0
 }
 
+#[cfg(windows)]
 /// 设置或取消当前用户的 Windows 开机自启注册表项。
 pub fn set_autostart(enable: bool) -> windows::core::Result<()> {
     let mut hkey = Default::default();
