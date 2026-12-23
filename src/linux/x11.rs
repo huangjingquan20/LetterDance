@@ -1,5 +1,6 @@
 //! X11 辅助：按键时间戳与全局快捷键、屏幕截取、窗口几何与全屏检测。
 
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
@@ -22,36 +23,168 @@ const KEYSYM_CONTROL: [u32; 2] = [0xffe3, 0xffe4];
 
 pub(super) fn probe() -> Result<String, String> {
     let (conn, screen) = x11rb::connect(None).map_err(|e| format!("无法连接 X 服务器: {e}"))?;
-    conn.xinput_xi_query_version(2, 2)
-        .map_err(|e| e.to_string())?
-        .reply()
-        .map_err(|e| format!("缺少 XInput2: {e}"))?;
-    pixel_format(&conn, screen)?;
-    let compositor = compositor_running(&conn, screen).map_err(|e| e.to_string())?;
+    let depth = pixel_format(&conn, screen)?;
+    let root = &conn.setup().roots[screen];
     Ok(format!(
-        "XInput2 可用，合成器{}",
-        if compositor {
-            "运行中"
-        } else {
-            "未运行（使用 Shape 裁剪，可随时启停）"
-        }
+        "{}x{}，色深 {depth}",
+        root.width_in_pixels, root.height_in_pixels
     ))
 }
 
-/// 截图与浮层都按 32bpp 小端 BGRX 处理。
-fn pixel_format(conn: &RustConnection, screen: usize) -> Result<(), String> {
+/// 诊断页的 X 环境检查行。
+pub(super) fn environment() -> Vec<(&'static str, Option<bool>, String)> {
+    let Ok((conn, screen)) = x11rb::connect(None) else {
+        return Vec::new();
+    };
+    let extension = |name: &str| {
+        conn.query_extension(name.as_bytes())
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|r| r.present)
+    };
+    let present = |ok: bool, missing: &str| {
+        if ok {
+            "可用".to_string()
+        } else {
+            missing.into()
+        }
+    };
+    let compositor = compositor_running(&conn, screen).unwrap_or(false);
+    let xinput = conn
+        .xinput_xi_query_version(2, 2)
+        .ok()
+        .is_some_and(|c| c.reply().is_ok());
+    let composite = extension("Composite");
+    let xfixes = extension("XFIXES");
+    let dpi = conn
+        .get_property(
+            false,
+            conn.setup().roots[screen].root,
+            AtomEnum::RESOURCE_MANAGER,
+            AtomEnum::STRING,
+            0,
+            1 << 16,
+        )
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .and_then(|r| {
+            String::from_utf8_lossy(&r.value)
+                .lines()
+                .find_map(|l| l.strip_prefix("Xft.dpi:").map(|v| v.trim().to_string()))
+        });
+    vec![
+        (
+            "合成器 (Compositor)",
+            None,
+            if compositor {
+                "运行中（32 位透明浮层）".into()
+            } else {
+                "未运行（Shape 裁剪模式，可随时启停）".into()
+            },
+        ),
+        (
+            "XInput2",
+            Some(xinput),
+            present(xinput, "缺失：无法捕获按键"),
+        ),
+        (
+            "XComposite",
+            None,
+            present(composite, "缺失：画面差分定位可能受遮挡影响"),
+        ),
+        ("XFixes", None, present(xfixes, "缺失（本程序不依赖）")),
+        (
+            "DPI / 缩放",
+            None,
+            format!(
+                "Xft.dpi={} GDK_SCALE={}",
+                dpi.as_deref().unwrap_or("未设置"),
+                std::env::var("GDK_SCALE").unwrap_or_else(|_| "未设置".into()),
+            ),
+        ),
+    ]
+}
+
+/// 内部一律使用 32bpp 小端 BGRX；16 位 RGB565 屏幕在收发时转换。
+fn pixel_format(conn: &RustConnection, screen: usize) -> Result<u8, String> {
     let setup = conn.setup();
-    let depth = setup.roots[screen].root_depth;
-    let bpp32 = setup
-        .pixmap_formats
-        .iter()
-        .any(|f| f.depth == depth && f.bits_per_pixel == 32);
-    if (depth == 24 || depth == 32) && bpp32 && setup.image_byte_order == ImageOrder::LSB_FIRST {
-        Ok(())
+    let root = &setup.roots[screen];
+    let depth = root.root_depth;
+    let bpp = |want: u8| {
+        setup
+            .pixmap_formats
+            .iter()
+            .any(|f| f.depth == depth && f.bits_per_pixel == want)
+    };
+    let rgb565 = || {
+        root.allowed_depths
+            .iter()
+            .flat_map(|d| d.visuals.iter())
+            .any(|v| {
+                v.visual_id == root.root_visual
+                    && (v.red_mask, v.green_mask, v.blue_mask) == (0xf800, 0x07e0, 0x001f)
+            })
+    };
+    let supported = match depth {
+        24 | 32 => bpp(32),
+        16 => bpp(16) && rgb565(),
+        _ => false,
+    };
+    if supported && setup.image_byte_order == ImageOrder::LSB_FIRST {
+        Ok(depth)
     } else {
         Err(format!(
-            "不支持的像素格式（色深 {depth}），需要 24 位真彩色"
+            "不支持的像素格式（色深 {depth}），需要 24 位真彩色或 16 位 RGB565"
         ))
+    }
+}
+
+/// ZPixmap 每行按 32 位对齐后的字节数。
+pub(super) fn rgb565_stride(width: usize) -> usize {
+    (width * 2).div_ceil(4) * 4
+}
+
+/// 把服务器返回的像素转成 BGRX；长度不足时返回 `None`。
+pub(super) fn to_bgrx(depth: u8, mut data: Vec<u8>, w: i32, h: i32) -> Option<Vec<u8>> {
+    let (w, h) = (usize::try_from(w).ok()?, usize::try_from(h).ok()?);
+    if depth != 16 {
+        if data.len() < w * h * 4 {
+            return None;
+        }
+        data.truncate(w * h * 4);
+        return Some(data);
+    }
+    let stride = rgb565_stride(w);
+    if w == 0 || data.len() < stride * h {
+        return None;
+    }
+    let mut out = Vec::with_capacity(w * h * 4);
+    for row in data.chunks_exact(stride).take(h) {
+        for p in row[..w * 2].chunks_exact(2) {
+            let v = u16::from_le_bytes([p[0], p[1]]);
+            let (r, g, b) = ((v >> 11) as u8, ((v >> 5) & 0x3f) as u8, (v & 0x1f) as u8);
+            out.extend_from_slice(&[
+                (b << 3) | (b >> 2),
+                (g << 2) | (g >> 4),
+                (r << 3) | (r >> 2),
+                0,
+            ]);
+        }
+    }
+    Some(out)
+}
+
+/// BGRA 帧打包为 RGB565（含行对齐填充）。
+pub(super) fn to_rgb565(out: &mut Vec<u8>, bgra: &[u8], w: usize) {
+    out.clear();
+    let pad = rgb565_stride(w) - w * 2;
+    for row in bgra.chunks_exact(w * 4) {
+        for p in row.chunks_exact(4) {
+            let v =
+                (u16::from(p[2] >> 3) << 11) | (u16::from(p[1] >> 2) << 5) | u16::from(p[0] >> 3);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend(std::iter::repeat_n(0, pad));
     }
 }
 
@@ -126,19 +259,53 @@ fn key_table(conn: &RustConnection) -> Result<[Option<KeyKind>; 256], BoxError> 
     Ok(table)
 }
 
+/// 带 `k` 的物理键；任意键盘分组里都没有时退回 evdev 的 K 键位。
+fn hotkey_code(conn: &RustConnection) -> Result<Option<u8>, BoxError> {
+    let setup = conn.setup();
+    let (min, max) = (setup.min_keycode, setup.max_keycode);
+    let map = conn.get_keyboard_mapping(min, max - min + 1)?.reply()?;
+    let per = usize::from(map.keysyms_per_keycode).max(1);
+    let found = (0..per).find_map(|column| {
+        map.keysyms
+            .chunks(per)
+            .position(|syms| syms.get(column) == Some(&KEYSYM_K))
+    });
+    Ok(found
+        .and_then(|i| u8::try_from(usize::from(min) + i).ok())
+        .or(Some(45).filter(|&c| c >= min && c <= max)))
+}
+
+/// NumLock / ScrollLock 实际绑定的修饰位（随键盘配置不同）。
+fn lock_masks(conn: &RustConnection) -> Result<Vec<u16>, BoxError> {
+    const LOCK_SYMS: [u32; 2] = [0xff7f, 0xff14];
+    let codes = keycodes(conn, &LOCK_SYMS)?;
+    let map = conn.get_modifier_mapping()?.reply()?;
+    let per = usize::from(map.keycodes_per_modifier()).max(1);
+    let mut masks = vec![u16::from(ModMask::LOCK)];
+    for (bit, keys) in map.keycodes.chunks(per).enumerate() {
+        // Mod2..Mod3 之外的位（Alt/Super/AltGr）不能当作锁定键忽略。
+        if (3..8).contains(&bit) && bit != 6 && keys.iter().any(|k| *k != 0 && codes.contains(k)) {
+            masks.push(1 << bit);
+        }
+    }
+    Ok(masks)
+}
+
 /// （重新）注册 Ctrl+Alt+Shift+K，返回 K 的键码。
 fn grab_hotkey(conn: &RustConnection, root: u32) -> Result<Option<u8>, BoxError> {
-    let hotkey = keycodes(conn, &[KEYSYM_K])?.first().copied();
+    let hotkey = hotkey_code(conn)?;
     conn.ungrab_key(0u8, root, ModMask::ANY)?;
     if let Some(code) = hotkey {
         let base = ModMask::CONTROL | ModMask::M1 | ModMask::SHIFT;
-        // NumLock / CapsLock 打开时也要能触发。
-        for extra in [
-            ModMask::from(0u16),
-            ModMask::LOCK,
-            ModMask::M2,
-            ModMask::LOCK | ModMask::M2,
-        ] {
+        // NumLock / CapsLock / ScrollLock 打开时也要能触发；带 Super 的组合不抓取。
+        let locks = lock_masks(conn)?;
+        for subset in 0..(1u32 << locks.len().min(4)) {
+            let extra = locks
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| subset & (1 << i) != 0)
+                .fold(0u16, |mask, (_, m)| mask | m);
+            let extra = ModMask::from(extra);
             let grabbed = conn
                 .grab_key(
                     false,
@@ -227,9 +394,18 @@ pub(super) fn spawn_input_thread(shared: Shared, keys: Sender<Key>) -> Result<()
                             shared.mark_key(ctrl);
                             let sym = keysym_of(&conn, ev.detail as u8);
                             shared.mark_return(matches!(sym, 0xff0d | 0xff8d));
+                            // BackSpace / Delete：立刻撤下遮罩，并作废排队中的插入。
+                            let erase = matches!(sym, 0xff08 | 0xffff);
+                            if erase {
+                                shared.generation.fetch_add(1, Ordering::SeqCst);
+                                let _ = shared.tx.send(Msg::CancelAll);
+                            }
                             if let Some(&Some(kind)) = table.get(ev.detail as usize) {
+                                super::stats::bump(&shared.stats.physical_keys);
                                 let kind = if ctrl || command.any(now) {
                                     KeyKind::Edit
+                                } else if sym == 0xff08 {
+                                    KeyKind::Erase
                                 } else {
                                     kind
                                 };
@@ -270,22 +446,56 @@ fn spawn_hotkey_thread(shared: Shared) -> Result<(), BoxError> {
     let mut hotkey = grab_hotkey(&conn, root)?;
     std::thread::Builder::new()
         .name("x11-hotkey".into())
-        .spawn(move || loop {
-            match conn.wait_for_event() {
-                Ok(Event::KeyPress(ev)) if Some(ev.detail) == hotkey => {
-                    let _ = shared.tx.send(Msg::Toggle);
-                }
-                Ok(Event::MappingNotify(ev)) if ev.request != Mapping::POINTER => {
-                    match grab_hotkey(&conn, root) {
-                        Ok(next) => hotkey = next,
-                        Err(err) => super::warn(format_args!("重新注册快捷键失败: {err}")),
+        .spawn(move || {
+            let mut latch = Latch::default();
+            let mut queued = None;
+            loop {
+                let event = match queued.take() {
+                    Some(event) => Ok(event),
+                    None => conn.wait_for_event(),
+                };
+                match event {
+                    Ok(Event::KeyPress(ev)) if Some(ev.detail) == hotkey => {
+                        if latch.press() {
+                            let _ = shared.tx.send(Msg::Toggle);
+                        }
                     }
+                    Ok(Event::KeyRelease(ev)) if Some(ev.detail) == hotkey => {
+                        // 自动连发是“同一时间戳的松开 + 按下”；往返一次保证按下事件已读到。
+                        let _ = conn.get_input_focus().map(|c| c.reply());
+                        queued = conn.poll_for_event().ok().flatten();
+                        let repeat = matches!(&queued, Some(Event::KeyPress(next))
+                            if next.detail == ev.detail && next.time == ev.time);
+                        if !repeat {
+                            latch.release();
+                        }
+                    }
+                    Ok(Event::MappingNotify(ev)) if ev.request != Mapping::POINTER => {
+                        match grab_hotkey(&conn, root) {
+                            Ok(next) => hotkey = next,
+                            Err(err) => super::warn(format_args!("重新注册快捷键失败: {err}")),
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
                 }
-                Ok(_) => {}
-                Err(_) => break,
             }
         })?;
     Ok(())
+}
+
+/// 长按只翻转一次：松开之前忽略后续按下。
+#[derive(Default)]
+struct Latch(bool);
+
+impl Latch {
+    fn press(&mut self) -> bool {
+        !std::mem::replace(&mut self.0, true)
+    }
+
+    fn release(&mut self) {
+        self.0 = false;
+    }
 }
 
 /// 焦点顶层窗口（客户区）。
@@ -305,6 +515,8 @@ pub(super) struct Screen {
     net_active_window: u32,
     net_wm_state: u32,
     net_wm_state_fullscreen: u32,
+    /// 缺少 XComposite 时直接读屏幕内容。
+    composite: bool,
 }
 
 impl Screen {
@@ -319,9 +531,9 @@ impl Screen {
         let net_wm_state_fullscreen = atom("_NET_WM_STATE_FULLSCREEN")?;
         let net_wm_pid = atom("_NET_WM_PID")?;
         // Composite 缺失时仍可工作（截图可能含遮挡窗口）。
-        if let Ok(cookie) = conn.composite_query_version(0, 4) {
-            let _ = cookie.reply();
-        }
+        let composite = conn
+            .composite_query_version(0, 4)
+            .is_ok_and(|cookie| cookie.reply().is_ok());
         Ok(Self {
             redirected: std::cell::Cell::new(x11rb::NONE),
             net_wm_pid,
@@ -330,6 +542,7 @@ impl Screen {
             net_active_window,
             net_wm_state,
             net_wm_state_fullscreen,
+            composite,
         })
     }
 
@@ -363,10 +576,10 @@ impl Screen {
             .ok()?
             .reply()
             .ok()?;
-        (reply.data.len() == (w * h * 4) as usize).then_some(RawBgraImage {
+        Some(RawBgraImage {
             width: w,
             height: h,
-            data: reply.data,
+            data: to_bgrx(reply.depth, reply.data, w, h)?,
         })
     }
 
@@ -499,7 +712,7 @@ impl Screen {
                 self.redirected.set(x11rb::NONE);
             }
         }
-        if self.redirected.get() != window.id {
+        if self.composite && self.redirected.get() != window.id {
             if let Ok(c) = self.conn.change_window_attributes(
                 window.id,
                 &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
@@ -537,10 +750,10 @@ impl Screen {
             .ok()?
             .reply()
             .ok()?;
-        (reply.data.len() >= (w * h * 4) as usize).then_some(RawBgraImage {
+        Some(RawBgraImage {
             width: w,
             height: h,
-            data: reply.data,
+            data: to_bgrx(reply.depth, reply.data, w, h)?,
         })
     }
 
@@ -570,6 +783,34 @@ impl Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rgb565_round_trips_with_scanline_padding() {
+        // 3 像素宽：每行 6 字节数据 + 2 字节填充。
+        let bgra = [
+            0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255, //
+            255, 255, 255, 255, 0, 0, 0, 255, 0x84, 0x82, 0x84, 255,
+        ];
+        let mut packed = Vec::new();
+        to_rgb565(&mut packed, &bgra, 3);
+        assert_eq!(packed.len(), 16);
+        assert_eq!(&packed[..2], &[0x00, 0xf8]);
+        let back = to_bgrx(16, packed, 3, 2).unwrap();
+        for (a, b) in back.chunks_exact(4).zip(bgra.chunks_exact(4)) {
+            assert_eq!(&a[..3], &b[..3]);
+        }
+        assert!(to_bgrx(16, vec![0; 6], 3, 1).is_none());
+        assert!(to_bgrx(24, vec![0; 3], 1, 1).is_none());
+    }
+
+    #[test]
+    fn hotkey_latch_toggles_once_per_physical_press() {
+        let mut latch = Latch::default();
+        assert!(latch.press());
+        assert!(!latch.press() && !latch.press());
+        latch.release();
+        assert!(latch.press());
+    }
 
     #[test]
     fn held_control_is_tracked_per_key_and_expires() {

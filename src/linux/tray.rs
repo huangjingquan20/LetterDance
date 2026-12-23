@@ -1,13 +1,22 @@
 //! StatusNotifierItem 托盘（纯 D-Bus，无需 GTK / AppIndicator 开发库）。
 
 use std::fs;
-use std::path::PathBuf;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::Ordering;
 
 use ksni::blocking::{Handle, TrayMethods};
-use ksni::menu::{CheckmarkItem, StandardItem};
+use ksni::menu::{CheckmarkItem, RadioGroup, RadioItem, StandardItem, SubMenu};
 
 use super::{Msg, Shared};
+use crate::config::PerformanceTier;
+
+const TIERS: [(PerformanceTier, &str); 3] = [
+    (PerformanceTier::High, "高刷流畅 (120 FPS)"),
+    (PerformanceTier::Balanced, "均衡推荐 (60 FPS)"),
+    (PerformanceTier::Eco, "极致省电 (30 FPS)"),
+];
 
 pub(super) struct AppTray {
     shared: Shared,
@@ -31,11 +40,11 @@ pub(super) fn spawn(shared: Shared) -> Result<Handle<AppTray>, ksni::Error> {
 }
 
 fn autostart_path() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("autostart").join("letterdance.desktop"))
+    Some(
+        super::runtime::config_base()?
+            .join("autostart")
+            .join("letterdance.desktop"),
+    )
 }
 
 /// 按 Desktop Entry 规范给 `Exec` 参数加引号并转义。
@@ -82,7 +91,8 @@ pub(super) fn set_autostart(enable: bool) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    fs::write(path, autostart_entry(&exe.to_string_lossy()))
+    fs::write(&path, autostart_entry(&exe.to_string_lossy()))?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
 }
 
 pub(super) fn autostart_enabled() -> bool {
@@ -105,7 +115,59 @@ pub(super) fn spawn_self(args: &[&str]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// 用系统默认编辑器打开配置；在后台线程回收子进程，避免僵尸进程和阻塞托盘。
+/// 终端编辑器需要套一个终端窗口。
+fn in_terminal(editor: &str) -> bool {
+    let name = Path::new(editor).file_name().and_then(|n| n.to_str());
+    matches!(
+        name,
+        Some("vi" | "vim" | "nvim" | "nano" | "micro" | "emacs-nox" | "hx")
+    )
+}
+
+/// `xdg-open` 之后依次尝试的编辑器命令。
+fn editor_commands(visual: Option<String>, editor: Option<String>) -> Vec<Vec<String>> {
+    let mut out = vec![vec!["xdg-open".to_string()]];
+    for value in [visual, editor].into_iter().flatten() {
+        let words: Vec<String> = value.split_whitespace().map(str::to_string).collect();
+        let Some(first) = words.first() else { continue };
+        if in_terminal(first) {
+            for terminal in ["x-terminal-emulator", "xterm"] {
+                let mut command = vec![terminal.to_string(), "-e".to_string()];
+                command.extend(words.clone());
+                out.push(command);
+            }
+        } else {
+            out.push(words);
+        }
+    }
+    for fallback in [
+        "mousepad",
+        "gedit",
+        "gnome-text-editor",
+        "kate",
+        "xed",
+        "pluma",
+    ] {
+        out.push(vec![fallback.to_string()]);
+    }
+    for terminal in ["x-terminal-emulator", "xterm"] {
+        out.push(vec![terminal.into(), "-e".into(), "nano".into()]);
+    }
+    out
+}
+
+/// 依次运行候选命令直到一个成功；`status` 会等待并回收子进程。
+fn run_first(commands: &[Vec<String>], path: &Path) -> bool {
+    commands.iter().any(|command| {
+        Command::new(&command[0])
+            .args(&command[1..])
+            .arg(path)
+            .status()
+            .is_ok_and(|status| status.success())
+    })
+}
+
+/// 打开配置文件；在后台线程回收子进程，避免僵尸进程和阻塞托盘。
 pub(super) fn open_config(path: PathBuf) {
     let spawned = std::thread::Builder::new()
         .name("xdg-open".into())
@@ -113,16 +175,12 @@ pub(super) fn open_config(path: PathBuf) {
             if !path.exists() {
                 let _ = crate::config::Config::default().save_to(&path);
             }
-            match std::process::Command::new("xdg-open").arg(&path).status() {
-                Ok(status) if status.success() => {}
-                Ok(status) => super::warn(format_args!(
-                    "xdg-open 失败（{status}），请手动编辑 {}",
+            let var = |name| std::env::var(name).ok();
+            if !run_first(&editor_commands(var("VISUAL"), var("EDITOR")), &path) {
+                super::warn(format_args!(
+                    "没有可用的编辑器，请手动编辑 {}",
                     path.display()
-                )),
-                Err(err) => super::warn(format_args!(
-                    "无法运行 xdg-open: {err}，请手动编辑 {}",
-                    path.display()
-                )),
+                ));
             }
         });
     if let Err(err) = spawned {
@@ -172,13 +230,8 @@ fn status_text(active: bool) -> &'static str {
     }
 }
 
-fn open_window(t: &mut AppTray, flag: &str) {
-    if let Err(err) = spawn_self(&[flag]) {
-        super::warn(format_args!(
-            "无法打开窗口: {err}，请编辑 {}",
-            t.shared.config_path.display()
-        ));
-    }
+fn send(t: &AppTray, msg: Msg) {
+    let _ = t.shared.tx.send(msg);
 }
 
 impl ksni::Tray for AppTray {
@@ -207,7 +260,11 @@ impl ksni::Tray for AppTray {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        let _ = self.shared.tx.send(Msg::Toggle);
+        send(self, Msg::ShowWindow { diagnostics: false });
+    }
+
+    fn secondary_activate(&mut self, _x: i32, _y: i32) {
+        send(self, Msg::Toggle);
     }
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
@@ -229,17 +286,41 @@ impl ksni::Tray for AppTray {
                 ..Default::default()
             }
             .into(),
-            item("设置 / Settings…", |t| open_window(t, "--settings")),
-            item("环境诊断 / Diagnostics…", |t| {
-                open_window(t, "--diagnostics")
+            item("参数设置与打字试打体验", |t| {
+                send(t, Msg::ShowWindow { diagnostics: false })
+            }),
+            item("运行状态与故障诊断…", |t| {
+                send(t, Msg::ShowWindow { diagnostics: true })
             }),
             ksni::MenuItem::Separator,
-            item("打开配置文件", |t| {
+            SubMenu {
+                label: "性能档位".into(),
+                submenu: vec![RadioGroup {
+                    selected: TIERS
+                        .iter()
+                        .position(|t| t.0 == self.shared.config().performance_tier)
+                        .unwrap_or(1),
+                    select: Box::new(|t: &mut Self, index| {
+                        if let Some(&(tier, _)) = TIERS.get(index) {
+                            send(t, Msg::SetTier(tier));
+                        }
+                    }),
+                    options: TIERS
+                        .iter()
+                        .map(|t| RadioItem {
+                            label: t.1.into(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                }
+                .into()],
+                ..Default::default()
+            }
+            .into(),
+            item("打开配置文件 (config.toml)", |t| {
                 open_config(t.shared.config_path.clone())
             }),
-            item("重新加载配置", |t| {
-                let _ = t.shared.tx.send(Msg::Reload);
-            }),
+            item("重新加载配置", |t| send(t, Msg::Reload)),
             CheckmarkItem {
                 label: "开机自启".into(),
                 checked: autostart_enabled(),
@@ -289,6 +370,51 @@ mod tests {
         assert_eq!(exec_quote("/a b/100%/x"), "\"/a b/100%%/x\"");
         assert_eq!(exec_quote("/$x"), r#""/\\$x""#);
         assert!(autostart_entry("/x").contains("Exec=\"/x\" --autostart\n"));
+    }
+
+    #[test]
+    fn menu_offers_every_action_and_clicks_route_correctly() {
+        let path = std::env::temp_dir().join(format!("ld-menu-{}/config.toml", std::process::id()));
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut tray = AppTray {
+            shared: Shared::new(path, tx, false),
+        };
+        let labels: Vec<String> = tray
+            .menu()
+            .into_iter()
+            .filter_map(|m| match m {
+                ksni::MenuItem::Standard(i) => Some(i.label),
+                ksni::MenuItem::Checkmark(i) => Some(i.label),
+                ksni::MenuItem::SubMenu(i) => Some(i.label),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(labels.len(), 8, "{labels:?}");
+        tray.activate(0, 0);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Msg::ShowWindow { diagnostics: false })
+        ));
+        tray.secondary_activate(0, 0);
+        assert!(matches!(rx.try_recv(), Ok(Msg::Toggle)));
+    }
+
+    #[test]
+    fn config_opener_falls_back_past_failures_and_wraps_terminal_editors() {
+        let commands = editor_commands(None, Some("vim -n".into()));
+        assert_eq!(commands[0], ["xdg-open"]);
+        assert_eq!(commands[1], ["x-terminal-emulator", "-e", "vim", "-n"]);
+        let chain = |names: &[&str]| {
+            names
+                .iter()
+                .map(|n| vec![n.to_string()])
+                .collect::<Vec<_>>()
+        };
+        assert!(run_first(
+            &chain(&["ld-no-such-editor", "false", "true"]),
+            Path::new("x")
+        ));
+        assert!(!run_first(&chain(&["false"]), Path::new("x")));
     }
 
     #[test]

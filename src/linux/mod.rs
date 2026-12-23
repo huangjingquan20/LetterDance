@@ -10,13 +10,17 @@ mod geometry;
 mod gtk;
 mod overlay;
 mod pacer;
+mod runtime;
 mod settings;
+mod stats;
 mod tray;
+mod ui;
 mod visual_diff;
 mod visual_fallback;
-mod ui;
 mod watch;
 mod x11;
+
+pub(crate) use runtime::config_base;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -27,7 +31,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crossbeam_channel::{unbounded, RecvTimeoutError, Sender};
 
 use crate::animator::Animator;
-use crate::config::Config;
+use crate::config::{Config, PerformanceTier};
 use crate::events::SpawnGlyphEvent;
 
 pub(crate) enum Msg {
@@ -39,6 +43,11 @@ pub(crate) enum Msg {
     },
     Toggle,
     Reload,
+    /// 打开或唤起设置 / 诊断窗口。
+    ShowWindow {
+        diagnostics: bool,
+    },
+    SetTier(PerformanceTier),
     /// 配置已更新，刷新托盘勾选状态。
     ConfigChanged,
     Quit,
@@ -58,6 +67,7 @@ pub(crate) struct Shared {
     pub generation: Arc<AtomicU64>,
     pub start: Instant,
     pub tx: Sender<Msg>,
+    pub stats: Arc<stats::Stats>,
     pub debug: bool,
 }
 
@@ -83,6 +93,7 @@ impl Shared {
             generation: Arc::new(AtomicU64::new(0)),
             start: Instant::now(),
             tx,
+            stats: Arc::default(),
             debug,
         }
     }
@@ -182,9 +193,11 @@ pub(crate) fn warn(line: std::fmt::Arguments<'_>) {
 }
 
 const HELP: &str = "LetterDance (Linux / X11)
-用法: letter_dance [--settings|--diagnostics] [--debug] [--diagnose] [--version] [--help]
-  --settings  打开图形设置窗口
-  --diagnostics 打开图形环境诊断页
+用法: letter_dance [--settings|--diagnostics|--autostart] [--debug] [--diagnose] [--version] [--help]
+  （无参数）   启动或唤起，并打开“参数设置与打字试打体验”窗口
+  --autostart 静默启动到托盘
+  --settings  启动或唤起，打开设置窗口
+  --diagnostics 启动或唤起，打开运行状态与故障诊断页
   --debug     向 stderr 输出运行日志（不含任何输入内容）
   --diagnose  检查 X11 / 合成器 / 无障碍总线 / 托盘 / 配置 后退出
 快捷键: Ctrl+Alt+Shift+K 暂停/恢复";
@@ -193,17 +206,32 @@ const WAYLAND_HINT: &str =
     "检测到 Wayland 会话，本版本仅支持 X11（XWayland 里也无法全局截图和读取按键）。\
 请注销后在登录界面选择 “Xorg / X11” 会话再运行。";
 
+/// Wayland 会话里残留的 `GDK_BACKEND=wayland` 会让设置窗口起不来：本程序只走 X11。
+fn force_x11_backend() {
+    let set = |name| std::env::var_os(name).filter(|v| !v.is_empty());
+    let needs_override = set("GDK_BACKEND").is_some_and(|v| v != "x11");
+    if set("DISPLAY").is_some() && needs_override {
+        // 仅在 `main` 开头、任何线程启动之前调用。
+        std::env::set_var("GDK_BACKEND", "x11");
+    }
+}
+
 pub fn run() -> i32 {
+    force_x11_backend();
     let mut debug = std::env::var_os("LETTERDANCE_DEBUG").is_some();
     let mut diagnose = false;
-    let mut window = None;
+    let mut autostart = false;
+    let mut diagnostics = false;
+    let mut ui_only = false;
     for arg in std::env::args_os().skip(1) {
         match arg.to_str() {
             Some("--debug") => debug = true,
             Some("--diagnose") => diagnose = true,
-            Some("--autostart") => {}
-            Some("--settings") => window = Some(false),
-            Some("--diagnostics") => window = Some(true),
+            Some("--autostart") => autostart = true,
+            Some("--settings") => diagnostics = false,
+            Some("--diagnostics") => diagnostics = true,
+            // 内部参数：由常驻进程启动的窗口进程。
+            Some("--ui") => ui_only = true,
             Some("--version") => {
                 println!("letter_dance {}", env!("CARGO_PKG_VERSION"));
                 return 0;
@@ -221,10 +249,10 @@ pub fn run() -> i32 {
     if diagnose {
         return run_diagnose();
     }
-    if let Some(diagnostics) = window {
+    if ui_only {
         return run_window(diagnostics);
     }
-    match run_app(debug) {
+    match run_app(debug, (!autostart).then_some(diagnostics)) {
         Ok(()) => 0,
         Err(err) => {
             warn(format_args!("启动或运行失败: {err}"));
@@ -276,8 +304,22 @@ fn diagnose_report() -> Vec<Check> {
         out.push(check("会话", Err(WAYLAND_HINT.into())));
     }
     out.push(check("X11", x11::probe()));
-    out.push(check("AT-SPI", atspi::probe()));
-    out.push(check("托盘", tray::probe()));
+    out.push((
+        None,
+        "Wayland",
+        if wayland_session() {
+            "当前是 Wayland 会话"
+        } else {
+            "未使用（X11 会话）"
+        }
+        .into(),
+    ));
+    for (name, ok, detail) in x11::environment() {
+        out.push((ok, name, detail));
+    }
+    out.push(check("AT-SPI2", atspi::probe()));
+    out.push(check("系统托盘 (SNI)", tray::probe()));
+    out.push((None, "输入法 (IME)", input_method()));
     let path = Config::config_path();
     out.push(check(
         "配置",
@@ -306,6 +348,33 @@ fn diagnose_report() -> Vec<Check> {
         .into(),
     ));
     out
+}
+
+/// 只看环境变量与正在运行的输入法进程。
+fn input_method() -> String {
+    let var = |name| std::env::var(name).unwrap_or_default();
+    let running: Vec<&str> = ["fcitx5", "fcitx", "ibus-daemon"]
+        .into_iter()
+        .filter(|want| {
+            std::fs::read_dir("/proc").is_ok_and(|entries| {
+                entries.flatten().any(|e| {
+                    std::fs::read_to_string(e.path().join("comm"))
+                        .is_ok_and(|comm| comm.trim() == *want)
+                })
+            })
+        })
+        .collect();
+    format!(
+        "运行中: {}；GTK_IM_MODULE={} QT_IM_MODULE={} XMODIFIERS={}",
+        if running.is_empty() {
+            "无".to_string()
+        } else {
+            running.join(", ")
+        },
+        var("GTK_IM_MODULE"),
+        var("QT_IM_MODULE"),
+        var("XMODIFIERS"),
+    )
 }
 
 fn render_report(checks: &[Check]) -> String {
@@ -347,38 +416,107 @@ fn spawn_signal_thread(tx: Sender<Msg>) -> Result<(), BoxError> {
     Ok(())
 }
 
-fn run_app(debug: bool) -> Result<(), BoxError> {
+type Tray = Arc<Mutex<Option<ksni::blocking::Handle<tray::AppTray>>>>;
+
+/// 没有托盘宿主或会话总线时仍可用快捷键与配置文件控制；注册放后台，不拖慢启动。
+fn spawn_tray(shared: Shared) -> Tray {
+    let slot = Tray::default();
+    let out = slot.clone();
+    let spawned = std::thread::Builder::new()
+        .name("tray-start".into())
+        .spawn(move || match tray::spawn(shared) {
+            Ok(handle) => *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle),
+            Err(err) => warn(format_args!("托盘图标不可用: {err}")),
+        });
+    if let Err(err) = spawned {
+        warn(format_args!("托盘图标不可用: {err}"));
+    }
+    slot
+}
+
+fn show_window(diagnostics: bool) {
+    let flag = if diagnostics {
+        "--diagnostics"
+    } else {
+        "--settings"
+    };
+    if let Err(err) = tray::spawn_self(&["--ui", flag]) {
+        warn(format_args!("无法打开窗口: {err}"));
+    }
+}
+
+/// 已有常驻进程：请它打开窗口；对方还在启动时稍等，实在联系不上就自己开。
+fn wake_running(diagnostics: bool) {
+    let command = if diagnostics {
+        "show-diagnostics"
+    } else {
+        "show-settings"
+    };
+    for _ in 0..20 {
+        if runtime::request(command).is_some_and(|r| r == "ok") {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    run_window(diagnostics);
+}
+
+fn serve_ipc(instance: &runtime::Instance, shared: &Shared) -> std::io::Result<()> {
+    let (tx, stats) = (shared.tx.clone(), shared.stats.clone());
+    instance.serve(move |command| {
+        match command {
+            "show-settings" => {
+                let _ = tx.send(Msg::ShowWindow { diagnostics: false });
+            }
+            "show-diagnostics" => {
+                let _ = tx.send(Msg::ShowWindow { diagnostics: true });
+            }
+            "stats" => return stats.render(),
+            "reset-stats" => stats.reset(),
+            _ => return "unknown".into(),
+        }
+        "ok".into()
+    })
+}
+
+/// `open`：启动后要显示的窗口页（`None` 为静默自启）。
+fn run_app(debug: bool, open: Option<bool>) -> Result<(), BoxError> {
     if wayland_session() {
         warn(format_args!("{WAYLAND_HINT}"));
     }
     let mut overlay = overlay::Overlay::new()?;
-    if !overlay.claim_single_instance()? {
-        eprintln!("LetterDance 已在运行。");
-        return Ok(());
-    }
+    let dir = runtime::runtime_dir().ok_or("找不到可用的私有运行目录")?;
+    let instance = runtime::Instance::claim(dir)?;
+    let instance = match instance {
+        Some(instance) if overlay.claim_single_instance()? => instance,
+        _ => {
+            match open {
+                Some(diagnostics) => wake_running(diagnostics),
+                None => eprintln!("LetterDance 已在运行。"),
+            }
+            return Ok(());
+        }
+    };
 
     let (tx, rx) = unbounded::<Msg>();
+    // 尽早接管信号：之后任何时刻退出都会清理锁与套接字。
+    spawn_signal_thread(tx.clone())?;
     let shared = Shared::new(Config::config_path(), tx.clone(), debug);
     // 设置窗口/编辑器保存后立即生效；监视失败时仍有“下次输入时重载”兜底。
-    if let Err(err) = watch::spawn(&shared.config_path, tx.clone()) {
+    if let Err(err) = watch::spawn(&shared.config_path, tx) {
         warn(format_args!("无法监视配置文件: {err}"));
     }
-    spawn_signal_thread(tx)?;
+    if let Err(err) = serve_ipc(&instance, &shared) {
+        warn(format_args!("无法监听本地套接字: {err}"));
+    }
     let claims = visual_fallback::Claims::default();
     let (key_tx, key_rx) = crossbeam_channel::bounded(64);
     x11::spawn_input_thread(shared.clone(), key_tx)?;
     atspi::spawn(shared.clone(), claims.clone())?;
     visual_fallback::spawn(shared.clone(), claims, key_rx)?;
-    // 没有托盘宿主（如原版 GNOME）时仍可用快捷键与配置文件控制。
-    let tray = match tray::spawn(shared.clone()) {
-        Ok(handle) => Some(handle),
-        Err(err) => {
-            warn(format_args!("托盘图标不可用: {err}"));
-            None
-        }
-    };
+    let tray = spawn_tray(shared.clone());
     let refresh_tray = || {
-        if let Some(t) = &tray {
+        if let Some(t) = tray.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             t.update(|_| {});
         }
     };
@@ -386,6 +524,9 @@ fn run_app(debug: bool) -> Result<(), BoxError> {
         "ready, config={}",
         shared.config_path.display()
     ));
+    if let Some(diagnostics) = open {
+        show_window(diagnostics);
+    }
 
     let mut animator = Animator::new();
     // AT-SPI 事件就是真实插入，不需要 Windows 版按屏幕位置做的 30 秒防重。
@@ -416,6 +557,11 @@ fn run_app(debug: bool) -> Result<(), BoxError> {
                         && generation == shared.generation.load(Ordering::SeqCst)
                     {
                         scale = events.first().map_or(1.0, |e| e.dpi_scale);
+                        stats::bump(&shared.stats.particle_batches);
+                        shared
+                            .stats
+                            .glyphs_spawned
+                            .fetch_add(events.len() as u64, Ordering::Relaxed);
                         animator.spawn_batch(
                             events,
                             is_ime_commit,
@@ -435,6 +581,14 @@ fn run_app(debug: bool) -> Result<(), BoxError> {
                     shared.log(format_args!("enabled={on}"));
                 }
                 Msg::Reload => shared.reload(),
+                Msg::ShowWindow { diagnostics } => show_window(diagnostics),
+                Msg::SetTier(tier) => {
+                    if let Err(err) = settings::persist_tier(&shared.config_path, tier) {
+                        warn(format_args!("无法保存性能档位: {err}"));
+                    }
+                    shared.reload();
+                    refresh_tray();
+                }
                 Msg::ConfigChanged => {
                     if !shared.enabled.load(Ordering::Relaxed) {
                         animator.cancel_all();
@@ -462,6 +616,9 @@ fn run_app(debug: bool) -> Result<(), BoxError> {
         if let Some(bounds) = geometry::overlay_bounds(&snapshots, &cfg, scale) {
             let began = shared.debug.then(Instant::now);
             let uploaded = overlay.render(&snapshots, bounds)?;
+            if uploaded {
+                stats::bump(&shared.stats.overlay_frames);
+            }
             if let Some(began) = began {
                 overlay.sync()?;
                 shared.log(format_args!("ft_us={}", began.elapsed().as_micros()));
@@ -477,7 +634,7 @@ fn run_app(debug: bool) -> Result<(), BoxError> {
         }
     }
     overlay.hide()?;
-    if let Some(t) = &tray {
+    if let Some(t) = tray.lock().unwrap_or_else(|e| e.into_inner()).take() {
         t.shutdown().wait();
     }
     shared.log(format_args!("bye"));

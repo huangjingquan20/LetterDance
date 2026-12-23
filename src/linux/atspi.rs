@@ -14,8 +14,8 @@ use zbus::message::Type;
 use zbus::zvariant::{self, DynamicType, OwnedObjectPath, OwnedValue, Value};
 use zbus::MatchRule;
 
-use super::visual_fallback::Claims;
-use super::{geometry, x11, BoxError, Msg, Shared};
+use super::visual_fallback::{is_editor_app, Claims};
+use super::{geometry, stats, x11, BoxError, Msg, Shared};
 use crate::capture::{extract_cell_from_buffer, ScreenRect};
 use crate::config::Config;
 use crate::events::SpawnGlyphEvent;
@@ -28,6 +28,7 @@ const ROLE_PASSWORD_TEXT: u32 = 40;
 const ROLE_TERMINAL: u32 = 60;
 const ROLE_APPLICATION: u32 = 75;
 const STATE_FOCUSED: u32 = 12;
+const STATE_EDITABLE: u32 = 7;
 const COORD_SCREEN: u32 = 0;
 const COORD_WINDOW: u32 = 1;
 /// 按键与文字落盘之间允许的最大间隔（覆盖输入法候选上屏的处理时间）。
@@ -55,19 +56,6 @@ fn a11y_connection() -> zbus::Result<Connection> {
     connection::Builder::address(address.as_str())?
         .method_timeout(CALL_TIMEOUT)
         .build()
-}
-
-/// 开机自启时无障碍总线可能比我们晚就绪，重试几秒。
-fn a11y_connection_with_retry() -> zbus::Result<Connection> {
-    let mut attempt = 0;
-    loop {
-        match a11y_connection() {
-            Ok(conn) => return Ok(conn),
-            Err(err) if attempt >= 10 => return Err(err),
-            Err(_) => std::thread::sleep(Duration::from_millis(500)),
-        }
-        attempt += 1;
-    }
 }
 
 pub(super) fn probe() -> Result<String, String> {
@@ -103,13 +91,7 @@ fn sender_pid(conn: &Connection, sender: &str) -> Option<u32> {
 /// 删除事件是否来自当前拥有键盘焦点的控件。查不到状态时按用户删除处理。
 fn delete_in_focused_widget(conn: &Connection, sender: &str, path: &str) -> bool {
     let states: Option<Vec<u32>> = conn
-        .call_method(
-            Some(sender),
-            path,
-            Some(IF_ACCESSIBLE),
-            "GetState",
-            &(),
-        )
+        .call_method(Some(sender), path, Some(IF_ACCESSIBLE), "GetState", &())
         .ok()
         .and_then(|m| m.body().deserialize().ok());
     states.is_none_or(|bits| bits.first().is_some_and(|b| b & (1 << STATE_FOCUSED) != 0))
@@ -158,9 +140,40 @@ fn watch_focus(conn: Connection, claims: Claims) -> Result<(), BoxError> {
     Ok(())
 }
 
+/// 在后台连接无障碍总线，不阻塞启动；总线晚就绪或重启时自动重连。
 pub(super) fn spawn(shared: Shared, claims: Claims) -> Result<(), BoxError> {
-    let conn = a11y_connection_with_retry()
-        .map_err(|e| format!("无法连接无障碍总线（请安装 at-spi2-core）: {e}"))?;
+    std::thread::Builder::new()
+        .name("atspi-supervisor".into())
+        .spawn(move || {
+            let mut failures = 0u32;
+            loop {
+                let session = a11y_connection()
+                    .map_err(BoxError::from)
+                    .and_then(|conn| listen(conn, shared.clone(), claims.clone()));
+                match session {
+                    Ok(()) => {
+                        super::warn(format_args!("无障碍总线连接已断开，稍后重连"));
+                        failures = 0;
+                    }
+                    Err(err) if failures == 0 => super::warn(format_args!(
+                        "无法连接无障碍总线（请安装 at-spi2-core），暂用画面差分定位: {err}"
+                    )),
+                    Err(_) => {}
+                }
+                failures = failures.saturating_add(1);
+                // 开机自启时总线可能稍晚就绪：先快后慢。
+                std::thread::sleep(Duration::from_millis(if failures <= 10 {
+                    500
+                } else {
+                    10_000
+                }));
+            }
+        })?;
+    Ok(())
+}
+
+/// 处理一次无障碍总线会话，直到连接断开。
+fn listen(conn: Connection, shared: Shared, claims: Claims) -> Result<(), BoxError> {
     let screen = x11::Screen::new()?;
     let rule = MatchRule::builder()
         .msg_type(Type::Signal)
@@ -182,96 +195,6 @@ pub(super) fn spawn(shared: Shared, claims: Claims) -> Result<(), BoxError> {
     let reader = shared.clone();
     let reader_claims = claims.clone();
     let reader_conn = conn.clone();
-    std::thread::Builder::new()
-        .name("atspi-read".into())
-        .spawn(move || {
-            let mut pids: HashMap<String, Option<u32>> = HashMap::new();
-            for message in signals {
-                let Ok(message) = message else { break };
-                let header = message.header();
-                let (Some(sender), Some(path)) = (header.sender(), header.path()) else {
-                    continue;
-                };
-                let body = message.body();
-                // 标准签名为 siiva{sv}；部分实现末尾是 (so)，按动态结构解析两者。
-                let Ok(fields) = body.deserialize::<zvariant::Structure<'_>>() else {
-                    continue;
-                };
-                let [Value::Str(kind), Value::I32(offset), Value::I32(_), value, ..] =
-                    fields.fields()
-                else {
-                    continue;
-                };
-                if pids.len() >= APP_CACHE && !pids.contains_key(sender.as_str()) {
-                    pids.clear();
-                }
-                let pid = *pids
-                    .entry(sender.to_string())
-                    .or_insert_with(|| sender_pid(&reader_conn, sender.as_str()));
-                // 程序输出（非按键触发）不认领，避免后台刷新屏蔽视觉兜底。
-                if let Some(pid) = pid.filter(|_| reader.key_within(KEY_GATE)) {
-                    reader_claims.event(pid, Instant::now());
-                }
-                if kind.as_str().starts_with("delete") {
-                    // 只有焦点控件里的删除才是用户退格：输入法候选窗（ibus-ui 的 label 等）
-                    // 在组词和上屏时也会发 delete，不能因此取消刚上屏文字的动画。
-                    if reader.key_within(KEY_GATE)
-                        && delete_in_focused_widget(&reader_conn, sender.as_str(), path.as_str())
-                    {
-                        // 代次递增：删除之前排队、尚未定位完的插入一律作废。
-                        reader.generation.fetch_add(1, Ordering::SeqCst);
-                        let _ = reader.tx.send(Msg::CancelAll);
-                    }
-                    continue;
-                }
-                if !kind.as_str().starts_with("insert") {
-                    continue;
-                }
-                let text = match value {
-                    Value::Str(s) => s.as_str(),
-                    Value::Value(inner) => match inner.as_ref() {
-                        Value::Str(s) => s.as_str(),
-                        _ => continue,
-                    },
-                    _ => continue,
-                };
-                // 在事件到达时就判定按键门控，排队时间不计入。
-                if !reader.key_within(KEY_GATE) {
-                    reader.log(format_args!("skip: no recent physical key"));
-                    continue;
-                }
-                if reader.last_key_was_shortcut() {
-                    reader.log(format_args!(
-                        "skip: inserted by a Ctrl shortcut (paste/undo)"
-                    ));
-                    continue;
-                }
-                let count = text
-                    .trim_end_matches('\n')
-                    .chars()
-                    .take(geometry::MAX_INSERT_CHARS + 1)
-                    .count();
-                if count == 0 || count > geometry::MAX_INSERT_CHARS || *offset < 0 {
-                    reader.log(format_args!("skip: bulk insert ignored"));
-                    continue;
-                }
-                reader.log(format_args!("rx "));
-                let insert = TextInsert {
-                    pid,
-                    sender: sender.to_string(),
-                    path: path.to_owned().into(),
-                    offset: *offset,
-                    text: text.to_owned(),
-                    received: Instant::now(),
-                    generation: reader.generation.load(Ordering::SeqCst),
-                };
-                if tx.try_send(insert).is_err() {
-                    reader.log(format_args!("skip: queue full"));
-                }
-            }
-            eprintln!("无障碍总线连接已断开");
-            let _ = reader.tx.send(Msg::Quit);
-        })?;
 
     std::thread::Builder::new()
         .name("atspi-locate".into())
@@ -289,6 +212,93 @@ pub(super) fn spawn(shared: Shared, claims: Claims) -> Result<(), BoxError> {
                 }
             }
         })?;
+
+    {
+        let mut pids: HashMap<String, Option<u32>> = HashMap::new();
+        for message in signals {
+            let Ok(message) = message else { break };
+            let header = message.header();
+            let (Some(sender), Some(path)) = (header.sender(), header.path()) else {
+                continue;
+            };
+            let body = message.body();
+            // 标准签名为 siiva{sv}；部分实现末尾是 (so)，按动态结构解析两者。
+            let Ok(fields) = body.deserialize::<zvariant::Structure<'_>>() else {
+                continue;
+            };
+            let [Value::Str(kind), Value::I32(offset), Value::I32(_), value, ..] = fields.fields()
+            else {
+                continue;
+            };
+            if pids.len() >= APP_CACHE && !pids.contains_key(sender.as_str()) {
+                pids.clear();
+            }
+            let pid = *pids
+                .entry(sender.to_string())
+                .or_insert_with(|| sender_pid(&reader_conn, sender.as_str()));
+            // 程序输出（非按键触发）不认领，避免后台刷新屏蔽视觉兜底。
+            if let Some(pid) = pid.filter(|_| reader.key_within(KEY_GATE)) {
+                reader_claims.event(pid, Instant::now());
+            }
+            if kind.as_str().starts_with("delete") {
+                // 只有焦点控件里的删除才是用户退格：输入法候选窗（ibus-ui 的 label 等）
+                // 在组词和上屏时也会发 delete，不能因此取消刚上屏文字的动画。
+                if reader.key_within(KEY_GATE)
+                    && delete_in_focused_widget(&reader_conn, sender.as_str(), path.as_str())
+                {
+                    // 代次递增：删除之前排队、尚未定位完的插入一律作废。
+                    reader.generation.fetch_add(1, Ordering::SeqCst);
+                    let _ = reader.tx.send(Msg::CancelAll);
+                }
+                continue;
+            }
+            if !kind.as_str().starts_with("insert") {
+                continue;
+            }
+            let text = match value {
+                Value::Str(s) => s.as_str(),
+                Value::Value(inner) => match inner.as_ref() {
+                    Value::Str(s) => s.as_str(),
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            // 在事件到达时就判定按键门控，排队时间不计入。
+            if !reader.key_within(KEY_GATE) {
+                reader.log(format_args!("skip: no recent physical key"));
+                continue;
+            }
+            if reader.last_key_was_shortcut() {
+                reader.log(format_args!(
+                    "skip: inserted by a Ctrl shortcut (paste/undo)"
+                ));
+                continue;
+            }
+            let count = text
+                .trim_end_matches('\n')
+                .chars()
+                .take(geometry::MAX_INSERT_CHARS + 1)
+                .count();
+            if count == 0 || count > geometry::MAX_INSERT_CHARS || *offset < 0 {
+                reader.log(format_args!("skip: bulk insert ignored"));
+                continue;
+            }
+            reader.log(format_args!("rx "));
+            stats::bump(&reader.stats.received);
+            let insert = TextInsert {
+                pid,
+                sender: sender.to_string(),
+                path: path.to_owned().into(),
+                offset: *offset,
+                text: text.to_owned(),
+                received: Instant::now(),
+                generation: reader.generation.load(Ordering::SeqCst),
+            };
+            if tx.try_send(insert).is_err() {
+                reader.log(format_args!("skip: queue full"));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -437,27 +447,41 @@ impl Locator {
         if role == ROLE_TERMINAL && self.shared.last_key_was_return() {
             return Err("terminal output after Return".into());
         }
-        let secure = role == ROLE_PASSWORD_TEXT || geometry::looks_masked(&insert.text);
+        // 先确认焦点：旁侧只读区域的刷新不能改写焦点控件的密码状态。
+        // 密码框必须在任何 Text 接口调用之前返回。
+        let states: Vec<u32> = self.call(dest, path, IF_ACCESSIBLE, "GetState", &())?;
+        let bits = states.first().copied().unwrap_or(0);
+        if bits & (1 << STATE_FOCUSED) == 0 {
+            return Err(format!("widget not focused (role {role})"));
+        }
+        let secure = is_secure(role, &insert.text);
         if let Some(pid) = insert.pid {
             self.claims.set_secure(pid, secure);
+        }
+        let names = self.app(dest, path).names.clone();
+        let target = names.last().map(String::as_str);
+        let stats = self.shared.stats.clone();
+        if secure {
+            stats::bump(&stats.blocked_password);
+            stats.note(target, "密码框隐私保护跳过");
+            return Err("password field".into());
+        }
+        if let Some(pid) = insert.pid {
             if self.claims.already_drawn(pid, insert.received) {
                 return Err("already animated visually".into());
             }
         }
-        if secure {
-            return Err("password field".into());
-        }
-        let states: Vec<u32> = self.call(dest, path, IF_ACCESSIBLE, "GetState", &())?;
-        if states
-            .first()
-            .is_none_or(|bits| bits & (1 << STATE_FOCUSED) == 0)
-        {
-            return Err(format!("widget not focused (role {role})"));
-        }
-        if let Some(app) = blacklisted(&cfg, &self.app(dest, path).names) {
+        if let Some(app) = blacklisted(&cfg, &names) {
+            stats::bump(&stats.blocked_blacklist);
+            stats.note(target, "前台软件位于黑名单");
             return Err(format!("blacklisted app {app}"));
         }
-        if cfg.auto_disable_fullscreen && self.screen.active_window_is_fullscreen() {
+        // 全屏的编辑器 / 终端 / 文档窗口不是游戏。
+        let writing =
+            bits & (1 << STATE_EDITABLE) != 0 || role == ROLE_TERMINAL || is_editor_app(&names);
+        if cfg.auto_disable_fullscreen && !writing && self.screen.active_window_is_fullscreen() {
+            stats::bump(&stats.blocked_fullscreen);
+            stats.note(target, "被全屏自动静默拦截");
             return Err("fullscreen window".into());
         }
         // 键入的文字末尾紧挨光标；离光标很远的插入是程序输出（终端回显、聊天消息等）。
@@ -510,6 +534,10 @@ impl Locator {
                         self.claims.need_visual(pid, Instant::now());
                     }
                 }
+                if located.is_err() {
+                    stats::bump(&stats.no_caret);
+                    stats.note(target, "目标软件未提供标准光标坐标");
+                }
                 match located? {
                     Some(event) => events.push(event),
                     None => missed.push((offset, ch)),
@@ -522,6 +550,8 @@ impl Locator {
             std::thread::sleep(PAINT_RETRY);
         }
         if events.is_empty() {
+            stats::bump(&stats.no_caret);
+            stats.note(target, "目标软件未提供标准光标坐标");
             // 有些控件返回空矩形而不是报错，同样交给视觉兜底。
             if let Some(pid) = insert.pid {
                 self.claims.need_visual(pid, Instant::now());
@@ -532,6 +562,8 @@ impl Locator {
             self.claims.has_geometry(pid);
         }
         events.sort_by_key(|e| (e.screen_rect.top, e.screen_rect.left));
+        stats::bump(&stats.caret_atspi);
+        stats.note(target, "已成功触发打字动效（AT-SPI）");
         self.shared.log(format_args!(
             "spawn role={role} inserted={count} scale={scale} masked={} glyphs={} first_rect=({},{})",
             events.iter().filter(|e| e.use_bg_mask).count(),
@@ -586,8 +618,7 @@ impl Locator {
                 )
                 .ok()
                 .and_then(|(sx, sy, sw, sh)| {
-                    let decision =
-                        geometry::coords_are_physical(scale, (ox, oy), (sx, sy), (x, y));
+                    let decision = geometry::coords_are_physical(scale, (ox, oy), (sx, sy), (x, y));
                     Some((decision, geometry::char_rect(sx, sy, sw, sh)?))
                 });
             rect = match physical {
@@ -647,6 +678,11 @@ impl Locator {
     }
 }
 
+/// 密码角色或回显全是掩码符号。
+fn is_secure(role: u32, text: &str) -> bool {
+    role == ROLE_PASSWORD_TEXT || geometry::looks_masked(text)
+}
+
 /// 黑名单条目可写 `keepassxc` 或 Windows 风格的 `keepassxc.exe`，不区分大小写。
 pub(super) fn blacklisted<'a>(cfg: &Config, names: &'a [String]) -> Option<&'a str> {
     names
@@ -658,6 +694,22 @@ pub(super) fn blacklisted<'a>(cfg: &Config, names: &'a [String]) -> Option<&'a s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn password_fields_are_secure_and_text_content_is_never_requested() {
+        assert!(is_secure(ROLE_PASSWORD_TEXT, "a"));
+        assert!(is_secure(0, "●●"));
+        assert!(!is_secure(0, "a"));
+        // 整个后端从不调用 Text.GetText，密码框在任何 Text 调用之前返回。
+        let source = include_str!("atspi.rs");
+        let code = &source[..source.find("#[cfg(test)]").unwrap()];
+        let call = ["\"Get", "Text\""].concat();
+        assert!(!code.contains(&call));
+        let handle = &code[code.find("fn handle(").unwrap()..];
+        assert!(
+            handle.find("return Err(\"password field\"").unwrap() < handle.find("IF_TEXT").unwrap()
+        );
+    }
 
     #[test]
     fn blacklist_matches_any_identity_with_or_without_exe_suffix() {

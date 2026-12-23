@@ -314,7 +314,10 @@ mod tests {
             Some(true)
         );
         // 窗口贴近左上角：差值仍是物理原点。
-        assert_eq!(coords_are_physical(2, (0, 28), (38, 66), (38, 38)), Some(true));
+        assert_eq!(
+            coords_are_physical(2, (0, 28), (38, 66), (38, 38)),
+            Some(true)
+        );
     }
 
     #[test]
@@ -329,7 +332,10 @@ mod tests {
     #[test]
     fn origin_near_zero_is_ambiguous_and_1x_is_physical() {
         assert_eq!(coords_are_physical(2, (2, 3), (10, 10), (8, 8)), None);
-        assert_eq!(coords_are_physical(1, (60, 60), (98, 98), (38, 38)), Some(true));
+        assert_eq!(
+            coords_are_physical(1, (60, 60), (98, 98), (38, 38)),
+            Some(true)
+        );
     }
 
     #[test]

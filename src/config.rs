@@ -142,7 +142,14 @@ impl Config {
                 }
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            // 无效 / 不可写的 XDG_CONFIG_HOME 回退到私有目录。
+            if let Some(base) = crate::linux::config_base() {
+                return base.join("letterdance").join("config.toml");
+            }
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let base = std::env::var_os("XDG_CONFIG_HOME")
                 .map(PathBuf::from)

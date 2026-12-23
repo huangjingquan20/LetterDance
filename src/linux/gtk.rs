@@ -67,6 +67,10 @@ bindings! {
     gtk_window_set_position(Widget, c_int);
     gtk_window_set_icon_name(Widget, *const c_char);
     gtk_window_present(Widget);
+    gtk_entry_new() -> Widget;
+    gtk_entry_set_placeholder_text(Widget, *const c_char);
+    gtk_widget_grab_focus(Widget);
+    gtk_label_set_selectable(Widget, c_int);
     gtk_box_new(c_int, c_int) -> Widget;
     gtk_box_pack_start(Widget, Widget, c_int, c_int, c_uint);
     gtk_box_pack_end(Widget, Widget, c_int, c_int, c_uint);

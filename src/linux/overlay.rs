@@ -11,7 +11,7 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use super::BoxError;
+use super::{x11, BoxError};
 use crate::animator::ParticleSnapshot;
 use crate::capture::{CapturedGlyph, ScreenRect};
 
@@ -40,6 +40,8 @@ pub(super) struct Overlay {
     frame: Vec<u8>,
     shown: Vec<u8>,
     runs: Vec<Rectangle>,
+    packed: Vec<u8>,
+    under: Vec<u8>,
 }
 
 impl Overlay {
@@ -63,6 +65,8 @@ impl Overlay {
             frame: Vec::new(),
             shown: Vec::new(),
             runs: Vec::new(),
+            packed: Vec::new(),
+            under: Vec::new(),
         })
     }
 
@@ -148,9 +152,8 @@ impl Overlay {
         let (w, h) = (bounds.width().min(MAX_W), bounds.height().min(MAX_H));
         compose_into(&mut self.frame, snapshots, bounds.left, bounds.top, w, h);
         if !self.surface.composited {
-            if let Some(first) = snapshots.first() {
-                flatten_onto(&mut self.frame, first.bg_color);
-            }
+            underlay_into(&mut self.under, snapshots, bounds.left, bounds.top, w, h);
+            flatten_onto(&mut self.frame, &self.under);
         }
         let moved = self.geometry != Some(bounds);
         if !moved && self.mapped && self.frame == self.shown {
@@ -191,15 +194,20 @@ impl Overlay {
             self.conn.map_window(window)?;
             self.mapped = true;
         }
+        let (data, stride) = if self.surface.depth == 16 {
+            x11::to_rgb565(&mut self.packed, &self.frame, w as usize);
+            (&self.packed, x11::rgb565_stride(w as usize))
+        } else {
+            (&self.frame, w as usize * 4)
+        };
         // 分带上传，避免超过单个 X 请求上限。
-        let stride = w as usize * 4;
         let limit = self
             .conn
             .maximum_request_bytes()
             .saturating_sub(64)
             .min(1 << 18);
         let rows = (limit / stride).max(1);
-        for (i, band) in self.frame.chunks(stride * rows).enumerate() {
+        for (i, band) in data.chunks(stride * rows).enumerate() {
             self.conn.put_image(
                 ImageFormat::Z_PIXMAP,
                 window,
@@ -400,7 +408,8 @@ fn draw_glyph(
     let (half_w, half_h) = (gw as f32 / 2.0, gh as f32 / 2.0);
     let (cx, cy) = (left + half_w, top + half_h);
     let (sin, cos) = rotation_deg.to_radians().sin_cos();
-    let reach = half_w.hypot(half_h) + 1.0;
+    // 不用 `hypot`：`hypotf` 会把最低 glibc 抬到 2.35。
+    let reach = (half_w * half_w + half_h * half_h).sqrt() + 1.0;
     let texel = |x: i32, y: i32| -> [f32; 4] {
         if x < 0 || y < 0 || x >= gw || y >= gh {
             return [0.0; 4];
@@ -449,15 +458,52 @@ fn draw_glyph(
     }
 }
 
-/// 无合成器时没有半透明：把半透明像素预先混到背景色上，避免发黑的边缘。
-fn flatten_onto(pixels: &mut [u8], bg: (u8, u8, u8)) {
-    for px in pixels.chunks_exact_mut(4) {
+/// 浮层下方此刻屏幕上的内容：各字符列铺自己的背景色；未遮罩的原字仍在原位。
+fn underlay_into(
+    buf: &mut Vec<u8>,
+    snapshots: &[ParticleSnapshot],
+    origin_x: i32,
+    origin_y: i32,
+    w: i32,
+    h: i32,
+) {
+    let (w, h) = (w.max(0), h.max(0));
+    buf.clear();
+    let Some(first) = snapshots.first() else {
+        return;
+    };
+    let bgra = |c: (u8, u8, u8)| [c.2, c.1, c.0, 255];
+    for _ in 0..w as usize * h as usize {
+        buf.extend_from_slice(&bgra(first.bg_color));
+    }
+    for s in snapshots {
+        let l = s.screen_rect.left.saturating_sub(origin_x).clamp(0, w) as usize;
+        let r = s.screen_rect.right.saturating_sub(origin_x).clamp(0, w) as usize;
+        for row in buf.chunks_exact_mut((w as usize * 4).max(1)) {
+            for px in row[l * 4..r.max(l) * 4].chunks_exact_mut(4) {
+                px.copy_from_slice(&bgra(s.bg_color));
+            }
+        }
+    }
+    for s in snapshots.iter().filter(|s| !s.mask_active) {
+        if let Some(glyph) = &s.captured_glyph {
+            let left = s.screen_rect.left.saturating_sub(origin_x) as f32;
+            let top = s.screen_rect.top.saturating_sub(origin_y) as f32;
+            draw_glyph(buf, w, h, glyph, left, top, 0.0, 1.0);
+        }
+    }
+}
+
+/// 无合成器时没有半透明：把半透明像素预先混到下方内容上，避免黑底和发黑的边缘。
+/// alpha 保留，供 Shape 裁剪判断。
+fn flatten_onto(pixels: &mut [u8], under: &[u8]) {
+    for (px, below) in pixels.chunks_exact_mut(4).zip(under.chunks_exact(4)) {
         if px[3] == 0 || px[3] == 255 {
             continue;
         }
         let rest = 255 - u16::from(px[3]);
-        for (c, v) in [bg.2, bg.1, bg.0].into_iter().enumerate() {
-            px[c] = px[c].saturating_add((u16::from(v) * rest / 255) as u8);
+        for c in 0..3 {
+            px[c] = px[c].saturating_add((u16::from(below[c]) * rest / 255) as u8);
         }
     }
 }
@@ -474,7 +520,8 @@ fn opaque_runs_into(out: &mut Vec<Rectangle>, pixels: &[u8], w: i32, h: i32) {
     {
         let mut start = None;
         for x in 0..=w as usize {
-            let solid = x < w as usize && row[x * 4 + 3] >= 32;
+            // 已与下方内容混合过，极淡像素也可以安全显示。
+            let solid = x < w as usize && row[x * 4 + 3] >= 2;
             match (solid, start) {
                 (true, None) => start = Some(x),
                 (false, Some(s)) => {
@@ -616,8 +663,33 @@ pub(super) mod tests {
     #[test]
     fn flattening_blends_partial_alpha_onto_background() {
         let mut px = vec![0, 0, 0, 128, 0, 0, 0, 0];
-        flatten_onto(&mut px, (200, 100, 50));
+        flatten_onto(&mut px, &[50, 100, 200, 255, 50, 100, 200, 255]);
         assert_eq!(&px[..4], &[24, 49, 99, 128]);
         assert_eq!(&px[4..], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn uncomposited_faint_unmasked_glyph_is_visible_and_never_black() {
+        let mut s = snapshot(0.25, 1.0);
+        s.mask_active = false;
+        s.bg_color = (255, 255, 255);
+        s.captured_glyph = Some(Arc::new(CapturedGlyph {
+            width: 2,
+            height: 2,
+            bgra_premul: [0, 0, 0, 255].repeat(4),
+        }));
+        let s = [s];
+        let mut frame = compose(&s, 10, 10, 2, 4);
+        let mut under = Vec::new();
+        underlay_into(&mut under, &s, 10, 10, 2, 4);
+        flatten_onto(&mut frame, &under);
+        let mut runs = Vec::new();
+        opaque_runs_into(&mut runs, &frame, 2, 4);
+        assert!(!runs.is_empty());
+        // 原字（第 0、1 行）本身是黑墨，浮层与之一致。
+        assert_eq!(&frame[..3], &[0, 0, 0]);
+        // 原字下方露出的那一行是白底上的淡墨：低不透明度可见且不是黑块。
+        let below = &frame[2 * 2 * 4..][..4];
+        assert!(below[0] < 255 && below[0] > 150, "{below:?}");
     }
 }

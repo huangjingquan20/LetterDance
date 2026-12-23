@@ -1,6 +1,7 @@
 //! Linux 配置读写：坏文件给出警告而不是静默忽略，保存后自动生效。
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -14,7 +15,7 @@ pub fn load(path: &Path) -> Result<Config, String> {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let cfg = Config::default();
-            if let Err(err) = cfg.save_to(path) {
+            if let Err(err) = save(path, &cfg) {
                 return Err(format!("无法写入默认配置: {err}"));
             }
             return Ok(cfg);
@@ -28,11 +29,26 @@ pub fn load(path: &Path) -> Result<Config, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("无法读取: {e}"))?;
     let mut cfg: Config = toml::from_str(text.trim_start_matches('\u{FEFF}'))
         .map_err(|e| format!("格式错误: {e}"))?;
-    if cfg.migrate_if_needed() {
-        let _ = cfg.save_to(path);
+    if migrate(&mut cfg) {
+        let _ = save(path, &cfg);
     }
     cfg.sanitize();
     Ok(cfg)
+}
+
+/// 旧版配置平滑迁移：只升级仍是旧默认值（220ms / 7px）的动画参数，其余一律保留。
+/// Linux 版从 v6 起发布，没写 `config_version` 的手写配置也不能被整套覆盖。
+fn migrate(cfg: &mut Config) -> bool {
+    let current = Config::default().config_version;
+    if cfg.config_version >= current {
+        return false;
+    }
+    if cfg.duration_ms == 220 && (cfg.float_distance - 7.0).abs() < 0.01 {
+        cfg.duration_ms = Config::default().duration_ms;
+        cfg.float_distance = Config::default().float_distance;
+    }
+    cfg.config_version = current;
+    true
 }
 
 /// 用于判断文件是否被改过。
@@ -51,7 +67,10 @@ fn write_atomic(
         fs::create_dir_all(dir)?;
     }
     let tmp = real.with_extension(format!("toml.tmp{}", std::process::id()));
-    let done = write(&tmp).and_then(|()| fs::rename(&tmp, &real));
+    // 配置里有黑名单等个人信息：仅本人可读写。
+    let done = write(&tmp)
+        .and_then(|()| fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)))
+        .and_then(|()| fs::rename(&tmp, &real));
     if done.is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -62,9 +81,9 @@ pub fn save(path: &Path, cfg: &Config) -> std::io::Result<()> {
     write_atomic(path, |tmp| cfg.save_to(tmp))
 }
 
-/// 只改顶层 `enabled` 一行，保留用户的注释与排版。
-fn with_enabled(text: &str, enabled: bool) -> String {
-    let line = format!("enabled = {enabled}");
+/// 只改一个顶层键所在的行，保留用户的注释与排版。
+fn with_value(text: &str, key: &str, value: &str) -> String {
+    let line = format!("{key} = {value}");
     let (bom, body) = match text.strip_prefix('\u{FEFF}') {
         Some(rest) => ("\u{FEFF}", rest),
         None => ("", text),
@@ -75,7 +94,7 @@ fn with_enabled(text: &str, enabled: bool) -> String {
         .map(|l| {
             let is_key = !found
                 && l.trim_start()
-                    .strip_prefix("enabled")
+                    .strip_prefix(key)
                     .is_some_and(|rest| rest.trim_start().starts_with('='));
             if !is_key {
                 return l.to_string();
@@ -97,7 +116,22 @@ pub fn persist_enabled(path: &Path, enabled: bool) -> Result<(), String> {
         return Ok(());
     }
     let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let next = with_enabled(&text, enabled);
+    let next = with_value(&text, "enabled", &enabled.to_string());
+    write_atomic(path, |tmp| fs::write(tmp, next)).map_err(|e| e.to_string())
+}
+
+/// 托盘切换性能档位。无效文件保持原样。
+pub fn persist_tier(path: &Path, tier: PerformanceTier) -> Result<(), String> {
+    if load(path)?.performance_tier == tier {
+        return Ok(());
+    }
+    let name = match tier {
+        PerformanceTier::High => "\"high\"",
+        PerformanceTier::Balanced => "\"balanced\"",
+        PerformanceTier::Eco => "\"eco\"",
+    };
+    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let next = with_value(&text, "performance_tier", name);
     write_atomic(path, |tmp| fs::write(tmp, next)).map_err(|e| e.to_string())
 }
 
@@ -294,6 +328,53 @@ mod tests {
     }
 
     #[test]
+    fn migration_upgrades_only_untouched_old_defaults() {
+        let path = temp("migrate");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for head in ["config_version = 5\n", "config_version = 3\n", ""] {
+            fs::write(
+                &path,
+                format!("{head}duration_ms = 220\nfloat_distance = 7.0\n"),
+            )
+            .unwrap();
+            let cfg = load(&path).unwrap();
+            assert_eq!(
+                (cfg.config_version, cfg.duration_ms, cfg.float_distance),
+                (6, 340, 13.0)
+            );
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        for (duration, float) in [(250, 7.0), (220, 9.5), (180, 4.0)] {
+            let body = format!(
+                "duration_ms = {duration}\nfloat_distance = {float:.1}\nopacity = 0.5\nstagger_ms = 40\n"
+            );
+            fs::write(&path, body).unwrap();
+            let cfg = load(&path).unwrap();
+            assert_eq!((cfg.duration_ms, cfg.float_distance), (duration, float));
+            assert_eq!((cfg.opacity, cfg.stagger_ms), (0.5, 40));
+        }
+    }
+
+    #[test]
+    fn defaults_match_the_windows_release() {
+        let c = Config::default();
+        assert_eq!(
+            (c.config_version, c.duration_ms, c.stagger_ms),
+            (6, 340, 26)
+        );
+        assert_eq!(
+            (c.float_distance, c.jitter_amplitude, c.jitter_rotation_deg),
+            (13.0, 0.0, 0.0)
+        );
+        assert_eq!(c.performance_tier, PerformanceTier::Balanced);
+        assert!(c.enable_bg_mask && c.ime_show_pinyin && c.auto_disable_fullscreen);
+        assert_eq!(c.opacity, 1.0);
+    }
+
+    #[test]
     fn apply_backs_up_a_broken_file() {
         let path = temp("broken-apply");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -309,11 +390,11 @@ mod tests {
     #[test]
     fn persisting_the_switch_keeps_comments_and_skips_broken_files() {
         assert_eq!(
-            with_enabled("# c\r\nenabled=true\r\nx = 1", false),
+            with_value("# c\r\nenabled=true\r\nx = 1", "enabled", "false"),
             "# c\r\nenabled = false\r\nx = 1"
         );
         assert_eq!(
-            with_enabled("\u{FEFF}x = 1\n", false),
+            with_value("\u{FEFF}x = 1\n", "enabled", "false"),
             "\u{FEFF}enabled = false\nx = 1\n"
         );
         let path = temp("switch");

@@ -334,10 +334,17 @@ fn looks_like_asterisk(
         return false;
     }
     let side = |row: &Vec<bool>| {
-        (row[..stem].iter().any(|&b| b), row[stem + 1..].iter().any(|&b| b))
+        (
+            row[..stem].iter().any(|&b| b),
+            row[stem + 1..].iter().any(|&b| b),
+        )
     };
-    let upper = rows[..h / 2].iter().any(|r| matches!(side(r), (true, true)));
-    let lower = rows[h / 2..].iter().any(|r| matches!(side(r), (true, true)));
+    let upper = rows[..h / 2]
+        .iter()
+        .any(|r| matches!(side(r), (true, true)));
+    let lower = rows[h / 2..]
+        .iter()
+        .any(|r| matches!(side(r), (true, true)));
     // 顶部与底部只有竖笔（或接近），不是贯穿的横笔。
     let narrow = |row: &Vec<bool>| row.iter().filter(|&&b| b).count() * 2 <= w;
     upper && lower && narrow(&rows[0]) && narrow(&rows[h - 1])
@@ -480,9 +487,10 @@ fn analyse(
             c.rect
         }
     });
-    if segments.iter().any(|&g| {
-        looks_like_bullet(after, g, bg, line) || looks_like_asterisk(after, g, bg, line)
-    }) {
+    if segments
+        .iter()
+        .any(|&g| looks_like_bullet(after, g, bg, line) || looks_like_asterisk(after, g, bg, line))
+    {
         return None;
     }
     segments.retain(|&s| !uncovered_by_block(before, after, s, bg));

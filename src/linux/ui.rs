@@ -4,6 +4,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_int, c_void};
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::time::SystemTime;
@@ -18,7 +20,7 @@ use x11rb::wrapper::ConnectionExt as _;
 
 use super::gtk::{c, take_string, Callback, Gtk, TextIter, Widget};
 use super::settings::{self, PRESETS};
-use super::{tray, BoxError};
+use super::{runtime, stats, tray, BoxError};
 use crate::config::{Config, PerformanceTier};
 
 const HORIZONTAL: c_int = 0;
@@ -79,6 +81,11 @@ struct Ui {
     running: Widget,
     start: Widget,
     report: Widget,
+    notebook: Widget,
+    playground: Widget,
+    pipeline: Widget,
+    pipeline_shown: RefCell<String>,
+    was_running: Cell<Option<bool>>,
     /// 打开窗口（或上次保存）时磁盘上的开关值。
     enabled_seen: Cell<bool>,
     stamp: Cell<Option<(SystemTime, u64)>>,
@@ -188,6 +195,56 @@ impl Ui {
             .is_some_and(|r| r.owner != x11rb::NONE)
     }
 
+    /// 切到指定页；回到设置页时让光标落在试打框。
+    fn show_page(&self, diagnostics: bool) {
+        // SAFETY: 控件存活。
+        unsafe {
+            (self.gtk.gtk_notebook_set_current_page)(self.notebook, c_int::from(diagnostics));
+            if !diagnostics {
+                (self.gtk.gtk_widget_grab_focus)(self.playground);
+            }
+        }
+    }
+
+    /// 常驻进程的实时流水线计数。
+    fn pipeline_text(&self) -> String {
+        match runtime::request("stats") {
+            Some(raw) => stats::describe(&raw),
+            None => "LetterDance 未运行或暂时无法连接，没有流水线计数。".to_string(),
+        }
+    }
+
+    fn export_report(&self) {
+        let body = format!(
+            "LetterDance {} 诊断报告（不含任何输入内容）\n\n{}\n{}",
+            env!("CARGO_PKG_VERSION"),
+            self.pipeline_text(),
+            super::render_report(&super::diagnose_report()),
+        );
+        let dir = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(runtime::runtime_dir);
+        let written = dir
+            .ok_or_else(|| "找不到可写目录".to_string())
+            .and_then(|dir| {
+                let path = dir.join("letterdance-diagnostics.txt");
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&path)
+                    .and_then(|mut f| f.write_all(body.as_bytes()))
+                    .map(|()| path)
+                    .map_err(|e| e.to_string())
+            });
+        match written {
+            Ok(path) => self.set_text(self.status, &format!("已导出诊断报告: {}", path.display())),
+            Err(err) => self.set_text(self.status, &format!("导出失败: {err}")),
+        }
+    }
+
     fn run_diagnostics(&self) {
         if self.pending.borrow().is_some() {
             return;
@@ -228,26 +285,35 @@ impl Ui {
             self.set_text_view(self.report, &report);
         }
         let running = self.daemon_running();
-        self.set_text(
-            self.running,
-            if running {
-                "● LetterDance 运行中"
-            } else {
-                "○ LetterDance 未运行"
-            },
-        );
+        if self.was_running.replace(Some(running)) != Some(running) {
+            self.set_text(
+                self.running,
+                if running {
+                    "● LetterDance 运行中"
+                } else {
+                    "○ LetterDance 未运行"
+                },
+            );
+        }
         // SAFETY: 控件存活。
         unsafe { (self.gtk.gtk_widget_set_sensitive)(self.start, c_int::from(!running)) }
-        // 另一个 `--settings` 进程请求把本窗口带到前台。
+        // 只在内容变化时更新：标签改字会向无障碍总线发事件。
+        let text = self.pipeline_text();
+        if *self.pipeline_shown.borrow() != text {
+            self.set_text(self.pipeline, &text);
+            *self.pipeline_shown.borrow_mut() = text;
+        }
+        // 另一个窗口请求：把本窗口带到前台（1 = 设置页，2 = 诊断页）。
         let raise = self
             .x
             .get_property(true, self.holder, self.raise_atom, AtomEnum::CARDINAL, 0, 1)
             .ok()
             .and_then(|c| c.reply().ok())
-            .is_some_and(|r| r.value_len > 0);
-        if raise {
+            .and_then(|r| r.value32().and_then(|mut v| v.next()));
+        if let Some(page) = raise {
             // SAFETY: 窗口存活。
             unsafe { (self.gtk.gtk_window_present)(self.window) }
+            self.show_page(page == 2);
         }
         while let Ok(Some(_)) = self.x.poll_for_event() {}
     }
@@ -265,6 +331,19 @@ macro_rules! handler {
 
 handler!(on_save, |ui| ui.save());
 handler!(on_diagnose, |ui| ui.run_diagnostics());
+handler!(on_show_diagnostics, |ui| ui.show_page(true));
+handler!(on_export, |ui| ui.export_report());
+handler!(on_reset_stats, |ui| {
+    let done = runtime::request("reset-stats").is_some();
+    ui.set_text(
+        ui.status,
+        if done {
+            "已清零流水线计数"
+        } else {
+            "LetterDance 未运行"
+        },
+    );
+});
 handler!(on_reset, |ui| {
     ui.show(&Config::default());
     ui.set_text(ui.status, "已填入默认值，点“应用 / 保存”生效");
@@ -301,7 +380,11 @@ unsafe extern "C" fn on_tick(data: *mut c_void) -> c_int {
 }
 
 /// 设置窗口单实例：已打开时请求前置并返回 `None`。
-fn claim(x: &RustConnection, screen: usize) -> Result<Option<(u32, u32)>, BoxError> {
+fn claim(
+    x: &RustConnection,
+    screen: usize,
+    diagnostics: bool,
+) -> Result<Option<(u32, u32)>, BoxError> {
     let atom = |name: String| -> Result<u32, BoxError> {
         Ok(x.intern_atom(false, name.as_bytes())?.reply()?.atom)
     };
@@ -309,7 +392,8 @@ fn claim(x: &RustConnection, screen: usize) -> Result<Option<(u32, u32)>, BoxErr
     let raise = atom("_LETTERDANCE_RAISE".into())?;
     let owner = x.get_selection_owner(lock)?.reply()?.owner;
     if owner != x11rb::NONE {
-        x.change_property32(PropMode::REPLACE, owner, raise, AtomEnum::CARDINAL, &[1])?;
+        let page = 1 + u32::from(diagnostics);
+        x.change_property32(PropMode::REPLACE, owner, raise, AtomEnum::CARDINAL, &[page])?;
         x.get_input_focus()?.reply()?;
         return Ok(None);
     }
@@ -341,7 +425,7 @@ pub(super) fn run(diagnostics: bool) -> Result<(), BoxError> {
         return Err("无法打开图形显示（检查 DISPLAY）".into());
     }
     let (x, screen) = x11rb::connect(None)?;
-    let Some((holder, raise_atom)) = claim(&x, screen)? else {
+    let Some((holder, raise_atom)) = claim(&x, screen, diagnostics)? else {
         return Ok(());
     };
     let instance_atom = x
@@ -389,8 +473,9 @@ pub(super) fn run(diagnostics: bool) -> Result<(), BoxError> {
         };
 
         let window = (gtk.gtk_window_new)(0);
-        (gtk.gtk_window_set_title)(window, c("LetterDance 设置 / Settings").as_ptr());
-        (gtk.gtk_window_set_default_size)(window, 620, 640);
+        // 普通（非置顶）窗口：不能遮挡置顶的字母浮层。
+        (gtk.gtk_window_set_title)(window, c("LetterDance 参数设置与打字试打体验").as_ptr());
+        (gtk.gtk_window_set_default_size)(window, 640, 680);
         (gtk.gtk_window_set_position)(window, 1);
         (gtk.gtk_window_set_icon_name)(window, c"input-keyboard".as_ptr());
 
@@ -401,6 +486,19 @@ pub(super) fn run(diagnostics: bool) -> Result<(), BoxError> {
 
         // 设置页
         let general = page();
+        pack(
+            general,
+            label("已就绪！在下方试打框或任意软件里打字即可预览；关闭窗口后常驻托盘。"),
+            false,
+        );
+        let playground = (gtk.gtk_entry_new)();
+        (gtk.gtk_entry_set_placeholder_text)(
+            playground,
+            c("点此打字试一试（支持中英文）…").as_ptr(),
+        );
+        pack(general, playground, false);
+        let show_diag = button("运行状态与故障诊断…");
+        pack(general, show_diag, false);
         let toggles = hbox(18);
         let enabled = check("启用动效");
         let mask = check("背景遮罩（消除重影）");
@@ -455,7 +553,7 @@ pub(super) fn run(diagnostics: bool) -> Result<(), BoxError> {
         let blacklist = text_view(false);
         let blacklist_scroll = scrolled(blacklist);
         pack(general, blacklist_scroll, true);
-        (gtk.gtk_notebook_append_page)(notebook, general, label("设置"));
+        (gtk.gtk_notebook_append_page)(notebook, scrolled(general), label("设置与试打"));
 
         // 诊断页
         let diag = page();
@@ -467,10 +565,20 @@ pub(super) fn run(diagnostics: bool) -> Result<(), BoxError> {
         pack(top, start, false);
         pack(top, run, false);
         pack(diag, top, false);
+        let pipeline = label("");
+        (gtk.gtk_label_set_line_wrap)(pipeline, 1);
+        (gtk.gtk_label_set_selectable)(pipeline, 1);
+        pack(diag, pipeline, false);
+        let tools = hbox(8);
+        let reset_stats = button("清零计数");
+        let export = button("导出诊断报告");
+        pack(tools, reset_stats, false);
+        pack(tools, export, false);
+        pack(diag, tools, false);
         let report = text_view(true);
         (gtk.gtk_text_view_set_editable)(report, 0);
         pack(diag, scrolled(report), true);
-        (gtk.gtk_notebook_append_page)(notebook, diag, label("环境诊断"));
+        (gtk.gtk_notebook_append_page)(notebook, diag, label("运行状态与故障诊断"));
 
         // 底部操作栏
         let bottom = (gtk.gtk_box_new)(VERTICAL, 6);
@@ -516,6 +624,11 @@ pub(super) fn run(diagnostics: bool) -> Result<(), BoxError> {
             running,
             start,
             report,
+            notebook,
+            playground,
+            pipeline,
+            pipeline_shown: RefCell::default(),
+            was_running: Cell::new(None),
             enabled_seen: Cell::new(cfg.enabled),
             stamp: Cell::new(stamp),
             pending: RefCell::new(None),
@@ -528,6 +641,9 @@ pub(super) fn run(diagnostics: bool) -> Result<(), BoxError> {
         connect(gtk, apply, c"clicked", on_save, data);
         connect(gtk, reset, c"clicked", on_reset, data);
         connect(gtk, run, c"clicked", on_diagnose, data);
+        connect(gtk, show_diag, c"clicked", on_show_diagnostics, data);
+        connect(gtk, export, c"clicked", on_export, data);
+        connect(gtk, reset_stats, c"clicked", on_reset_stats, data);
         connect(gtk, start, c"clicked", on_start, data);
         let handlers: [Callback; 3] = [on_preset0, on_preset1, on_preset2];
         for (w, f) in preset_buttons.into_iter().zip(handlers) {
@@ -537,7 +653,7 @@ pub(super) fn run(diagnostics: bool) -> Result<(), BoxError> {
         ui.show(&cfg);
         ui.set_checked(ui.autostart, tray::autostart_enabled());
         (gtk.gtk_widget_show_all)(window);
-        (gtk.gtk_notebook_set_current_page)(notebook, c_int::from(diagnostics));
+        ui.show_page(diagnostics);
         (gtk.g_timeout_add)(300, on_tick, data);
         ui
     };

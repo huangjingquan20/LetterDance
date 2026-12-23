@@ -13,7 +13,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError};
 
 use super::visual_diff::{find_typed, Cursor, Found, Outcome, Request};
 use super::x11::{self, Window};
-use super::{geometry, BoxError, Msg, Shared};
+use super::{geometry, stats, BoxError, Msg, Shared};
 use crate::capture::{RawBgraImage, ScreenRect};
 use crate::events::SpawnGlyphEvent;
 
@@ -23,7 +23,9 @@ pub enum KeyKind {
     Char,
     /// 空格 / 数字：也可能是输入法上屏。
     Commit,
-    /// 删除、回车、方向键、组合键：丢弃基线。
+    /// BackSpace：退回到上一个字出现之前的画面。
+    Erase,
+    /// 回车、方向键、组合键等：丢弃基线。
     Edit,
 }
 
@@ -140,6 +142,8 @@ struct Engine {
     /// 当前窗口里识别到的光标（屏幕坐标）。
     caret: Option<(u32, Cursor)>,
     pending: Option<Pending>,
+    /// 上一个单键字符出现之前的画面，供“退格后立刻重打”使用。
+    undo: Option<Baseline>,
 }
 
 fn offset(r: ScreenRect, dx: i32, dy: i32) -> ScreenRect {
@@ -149,6 +153,39 @@ fn offset(r: ScreenRect, dx: i32, dy: i32) -> ScreenRect {
         right: r.right + dx,
         bottom: r.bottom + dy,
     }
+}
+
+/// 全屏时仍可能是在写字的程序（其余全屏窗口按游戏/视频处理）。
+pub(super) fn is_editor_app(names: &[String]) -> bool {
+    const EDITORS: [&str; 24] = [
+        "code",
+        "code-oss",
+        "codium",
+        "gedit",
+        "gnome-text-editor",
+        "mousepad",
+        "kate",
+        "kwrite",
+        "xed",
+        "pluma",
+        "sublime_text",
+        "emacs",
+        "gvim",
+        "typora",
+        "obsidian",
+        "xterm",
+        "gnome-terminal",
+        "gnome-terminal-server",
+        "xfce4-terminal",
+        "konsole",
+        "kitty",
+        "alacritty",
+        "soffice",
+        "soffice.bin",
+    ];
+    names.iter().any(|n| {
+        EDITORS.contains(&n.as_str()) || n.starts_with("libreoffice") || n.starts_with("jetbrains-")
+    })
 }
 
 /// 截取区域：已知光标时取其上下一条横带，否则整个窗口（限制大小）。
@@ -171,18 +208,32 @@ impl Engine {
         if !self.shared.enabled.load(Ordering::Relaxed) {
             return None;
         }
-        let cfg = self.shared.config();
         let window = self.screen.focused_window()?;
         if window.pid == Some(std::process::id()) {
             return None;
         }
-        if super::atspi::blacklisted(&cfg, &self.screen.window_names(&window)).is_some() {
-            return None;
-        }
-        if cfg.auto_disable_fullscreen && self.screen.active_window_is_fullscreen() {
-            return None;
-        }
         Some(window)
+    }
+
+    /// 黑名单与全屏拦截；只在新一轮按键开始时计数。
+    fn blocked(&self, window: &Window) -> bool {
+        let cfg = self.shared.config();
+        let names = self.screen.window_names(window);
+        let stats = &self.shared.stats;
+        let (counter, reason) = if super::atspi::blacklisted(&cfg, &names).is_some() {
+            (&stats.blocked_blacklist, "前台软件位于黑名单")
+        } else if cfg.auto_disable_fullscreen
+            && self.screen.active_window_is_fullscreen()
+            && !is_editor_app(&names)
+        {
+            (&stats.blocked_fullscreen, "被全屏自动静默拦截")
+        } else {
+            return false;
+        };
+        stats::bump(&stats.received);
+        stats::bump(counter);
+        stats.note(names.last().map(String::as_str), reason);
+        true
     }
 
     fn grab(&mut self, window: Window, area: ScreenRect) -> Option<Baseline> {
@@ -202,11 +253,26 @@ impl Engine {
     }
 
     fn key(&mut self, key: Key) {
-        if key.kind == KeyKind::Edit {
-            self.pending = None;
-            self.baseline = None;
-            self.caret = None;
-            return;
+        match key.kind {
+            KeyKind::Edit => {
+                self.pending = None;
+                self.baseline = None;
+                self.caret = None;
+                self.undo = None;
+                return;
+            }
+            KeyKind::Erase => {
+                // 紧接着重打时程序可能还没重绘完，现截的基线会含着刚删掉的字。
+                self.pending = None;
+                self.caret = None;
+                self.baseline = self
+                    .undo
+                    .take()
+                    .filter(|b| key.at.saturating_duration_since(b.at) < BASELINE_TTL)
+                    .map(|b| Baseline { at: key.at, ..b });
+                return;
+            }
+            KeyKind::Char | KeyKind::Commit => {}
         }
         let commit = key.kind == KeyKind::Commit;
         if let Some(p) = &mut self.pending {
@@ -221,7 +287,7 @@ impl Engine {
             !w.pid
                 .is_some_and(|p| self.claims.blocks(p, key.at, Instant::now()))
         });
-        let Some(window) = target else {
+        let Some(window) = target.filter(|w| !self.blocked(w)) else {
             self.baseline = None;
             return;
         };
@@ -254,6 +320,20 @@ impl Engine {
         if let Some(p) = &mut self.pending {
             p.tick += 1;
             if p.tick >= TICKS_MS.len() {
+                let first = p.first;
+                let claimed = latest
+                    .window
+                    .pid
+                    .is_some_and(|pid| self.claims.blocks(pid, first, Instant::now()));
+                if !claimed {
+                    stats::bump(&self.shared.stats.received);
+                    stats::bump(&self.shared.stats.no_caret);
+                    let names = self.screen.window_names(&latest.window);
+                    self.shared.stats.note(
+                        names.last().map(String::as_str),
+                        "画面差分未找到光标处的新字",
+                    );
+                }
                 self.pending = None;
                 // 下次新建基线时重新截整窗。
                 self.caret = None;
@@ -296,6 +376,7 @@ impl Engine {
         let Some(base) = &self.baseline else { return };
         match find_typed(&base.image, &after.image, req) {
             Outcome::Redraw => {
+                self.undo = None;
                 self.shared.log(format_args!("visual: skip large redraw"));
                 self.pending = None;
                 self.caret = None;
@@ -314,12 +395,20 @@ impl Engine {
                     return;
                 }
                 self.emit(&after, &found);
+                stats::bump(&self.shared.stats.received);
+                stats::bump(&self.shared.stats.caret_visual);
+                let names = self.screen.window_names(&window);
+                self.shared.stats.note(
+                    names.last().map(String::as_str),
+                    "已成功触发打字动效（画面差分）",
+                );
                 if let Some(c) = found.cursor {
                     let rect = offset(c.rect, area.left, area.top);
                     self.caret = Some((window.id, Cursor { rect, ..c }));
                 }
                 self.pending = None;
-                self.baseline = Some(after);
+                let before = self.baseline.replace(after);
+                self.undo = before.filter(|_| keys == 1);
             }
         }
     }
@@ -390,6 +479,7 @@ pub(super) fn spawn(shared: Shared, claims: Claims, keys: Receiver<Key>) -> Resu
                 baseline: None,
                 caret: None,
                 pending: None,
+                undo: None,
             };
             loop {
                 // 空闲时完全阻塞。
