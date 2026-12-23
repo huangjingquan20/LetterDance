@@ -26,7 +26,7 @@ Version: $VERSION
 Architecture: $ARCH
 Maintainer: huangjingquan20 <266102174+huangjingquan20@users.noreply.github.com>
 Depends: libc6 (>= ${GLIBC:-2.34}), libgcc-s1, at-spi2-core
-Recommends: picom | compton | xcompmgr, xdg-utils
+Recommends: picom | compton | xcompmgr, xdg-utils, libgtk-3-0t64 | libgtk-3-0
 Section: utils
 Priority: optional
 Description: Typing animation overlay for X11 desktops

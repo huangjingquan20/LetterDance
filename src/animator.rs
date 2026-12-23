@@ -49,6 +49,7 @@ struct Particle {
     jitter_rot_deg: f32,
     base_alpha: f32,
     dir_sign: f32,
+    opaque_landing: bool,
 }
 
 impl Particle {
@@ -88,7 +89,14 @@ impl Particle {
         let jitter_px = self.jitter_amp * scale_dpi;
 
         let mut dy = rise * (1.0 - ease);
-        let alpha = (ease * self.base_alpha).clamp(0.0, 1.0);
+        // 不透明度 < 1 时，落位阶段平滑升到完全不透明，浮层撤下瞬间才不会“跳亮”。
+        let landing = if self.opaque_landing {
+            smoothstep(0.45, 0.85, u)
+        } else {
+            0.0
+        };
+        let peak = self.base_alpha + (1.0 - self.base_alpha) * landing;
+        let alpha = (ease * peak).clamp(0.0, 1.0);
 
         let (mut dx, mut rot) = if jitter_px <= 0.01 && self.jitter_rot_deg <= 0.01 {
             (0.0, 0.0)
@@ -104,7 +112,9 @@ impl Particle {
         if dx.abs() < 0.08 || u > 0.96 {
             dx = 0.0;
         }
-        if dy.abs() < 0.2 || u > 0.96 {
+        // 双线性合成能画亚像素位移，过大的吸附阈值反而会在末尾跳一下。
+        let snap = if self.opaque_landing { 0.02 } else { 0.2 };
+        if dy.abs() < snap || u > 0.96 {
             dy = 0.0;
         }
         if rot.abs() < 0.05 || u > 0.96 {
@@ -137,6 +147,8 @@ pub struct Animator {
     next_id: u64,
     /// 是否按屏幕位置拒绝近期重复字符（Windows 靠画面差分定位时需要）。
     position_history: bool,
+    /// 落位时是否过渡到完全不透明（浮层按亚像素合成时使用）。
+    opaque_landing: bool,
 }
 
 impl Animator {
@@ -146,6 +158,7 @@ impl Animator {
             recent_rects: VecDeque::with_capacity(RECENT_RECT_CAP),
             next_id: 1,
             position_history: true,
+            opaque_landing: false,
         }
     }
 
@@ -153,6 +166,11 @@ impl Animator {
     #[cfg_attr(windows, allow(dead_code))]
     pub fn set_position_history(&mut self, on: bool) {
         self.position_history = on;
+    }
+
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn set_opaque_landing(&mut self, on: bool) {
+        self.opaque_landing = on;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -287,6 +305,7 @@ impl Animator {
                 jitter_rot_deg: cfg.jitter_rotation_deg,
                 base_alpha: cfg.opacity,
                 dir_sign,
+                opaque_landing: self.opaque_landing,
             });
 
             if self.recent_rects.len() >= RECENT_RECT_CAP {
@@ -729,6 +748,31 @@ mod event_source_tests {
         let mut a = Animator::new();
         a.set_position_history(false);
         a
+    }
+
+    #[test]
+    fn landing_has_no_position_or_opacity_pop() {
+        for tier_ms in [8u64, 16, 33] {
+            let mut animator = Animator::new();
+            animator.set_opaque_landing(true);
+            let cfg = Config {
+                opacity: 0.4,
+                duration_ms: 180,
+                ..Config::default()
+            };
+            let start = Instant::now();
+            animator.spawn_batch(vec![event(100, 10)], false, &cfg, start);
+            let mut previous = cfg.float_distance;
+            let mut last = None;
+            for ms in (0..180).step_by(tier_ms as usize) {
+                let s = animator.snapshots(start + Duration::from_millis(ms)).remove(0);
+                assert!(s.dy <= previous, "monotonic");
+                previous = s.dy;
+                last = Some(s);
+            }
+            let last = last.unwrap();
+            assert!(last.dy < 0.1 && last.alpha > 0.97, "{tier_ms}: {} {}", last.dy, last.alpha);
+        }
     }
 
     #[test]
