@@ -36,6 +36,8 @@ pub struct Found {
     pub bg: (u8, u8, u8),
     /// 带下划线的输入法预编辑（内联拼音）。
     pub preedit: bool,
+    /// 按方块字切分出的整词上屏（同步上浮、可达 8 字）；逐键连打不算。
+    pub commit: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -543,7 +545,8 @@ fn analyse(
 
     // CJK 近似方形。只有方块字数多于按键数才认为是整词上屏（否则是带空格的快速连打）。
     let square = (uw as f32 / uh.max(line_h * 3 / 4) as f32).round() as i32;
-    let glyphs = if req.may_commit && uw * 2 >= uh * 3 && uh >= 9 && square as usize > keys {
+    let commit = req.may_commit && uw * 2 >= uh * 3 && uh >= 9 && square as usize > keys;
+    let glyphs = if commit {
         let n = square.min(MAX_IME_COMMIT_GLYPHS as i32);
         (0..n)
             .map(|i| ScreenRect {
@@ -568,6 +571,7 @@ fn analyse(
         cursor,
         bg,
         preedit: false,
+        commit,
     })
 }
 
@@ -808,6 +812,7 @@ pub(super) mod tests {
             },
         ));
         assert_eq!(f.glyphs.len(), 4);
+        assert!(f.commit, "a whole CJK word committed");
         assert!(f
             .glyphs
             .iter()

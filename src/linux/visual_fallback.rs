@@ -674,7 +674,8 @@ impl Engine {
             events[0].screen_rect.height(),
         ));
         let _ = self.shared.tx.send(Msg::Spawn {
-            is_ime_commit: !found.preedit && events.len() > 1,
+            // 快速连打时一次差分含多个字，仍按逐字输入限 3 个。
+            is_ime_commit: found.commit && !found.preedit,
             events,
             generation: self.shared.generation.load(Ordering::SeqCst),
         });
