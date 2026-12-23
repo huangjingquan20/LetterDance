@@ -615,7 +615,51 @@ fn join(a: ScreenRect, b: ScreenRect) -> ScreenRect {
 }
 
 /// 比较两帧同一区域，返回新打出来的字。
+///
+/// 拼写检查的红色波浪线会随按键整词出现或消失，使变化区域远大于一个字；
+/// 直接比较找不到时，忽略红色像素的增删再比一次。
 pub fn find_typed(before: &RawBgraImage, after: &RawBgraImage, req: Request) -> Outcome {
+    match find_exact(before, after, req) {
+        Outcome::Found(found) => Outcome::Found(found),
+        first => match without_red_marks(before, after) {
+            Some((b, a)) => match find_exact(&b, &a, req) {
+                Outcome::Found(found) => Outcome::Found(found),
+                _ => first,
+            },
+            None => first,
+        },
+    }
+}
+
+/// 把“一帧是红色、另一帧不是”的像素抹平；没有这样的像素时返回 `None`。
+fn without_red_marks(
+    before: &RawBgraImage,
+    after: &RawBgraImage,
+) -> Option<(RawBgraImage, RawBgraImage)> {
+    if !valid(before) || !valid(after) || before.data.len() != after.data.len() {
+        return None;
+    }
+    // BGRA。
+    let red = |p: &[u8]| i32::from(p[2]) - i32::from(p[0].max(p[1])) > 40;
+    let copy = |i: &RawBgraImage| RawBgraImage {
+        width: i.width,
+        height: i.height,
+        data: i.data.clone(),
+    };
+    let (mut b, mut a) = (copy(before), copy(after));
+    let mut touched = false;
+    for (p, q) in b.data.chunks_exact_mut(4).zip(a.data.chunks_exact_mut(4)) {
+        match (red(p), red(q)) {
+            (true, false) => p.copy_from_slice(q),
+            (false, true) => q.copy_from_slice(p),
+            _ => continue,
+        }
+        touched = true;
+    }
+    touched.then_some((b, a))
+}
+
+fn find_exact(before: &RawBgraImage, after: &RawBgraImage, req: Request) -> Outcome {
     if !valid(before)
         || !valid(after)
         || before.width != after.width
@@ -1015,5 +1059,24 @@ pub(super) mod tests {
             },
         ));
         assert!(f.preedit);
+    }
+
+    #[test]
+    fn vanishing_spellcheck_squiggle_does_not_hide_the_typed_letter() {
+        let (mut a, mut b) = (blank(LIGHT), blank(LIGHT));
+        for i in 0..12 {
+            letter(&mut a, LIGHT, 40 + i * 8);
+            letter(&mut b, LIGHT, 40 + i * 8);
+        }
+        // BGRA 红色波浪线只在按键前存在。
+        for x in 40..136 {
+            fill(&mut a, [0, 0, 230], x, 34 + (x / 2) % 2, 1, 1);
+        }
+        cursor(&mut a, LIGHT, CursorShape::Bar, 136);
+        letter(&mut b, LIGHT, 136);
+        cursor(&mut b, LIGHT, CursorShape::Bar, 144);
+        let f = found(find_typed(&a, &b, req()));
+        assert_eq!(f.glyphs.len(), 1);
+        assert!(f.glyphs[0].left >= 135, "{:?}", f.glyphs);
     }
 }
