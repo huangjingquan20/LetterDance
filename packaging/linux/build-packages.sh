@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 从当前源码构建 .deb / .rpm / .tar.gz 到 dist/，并更新 dist/SHA256SUMS.txt。
-# 需要: cargo、dpkg-deb、rpmbuild。装了 cargo-zigbuild（和 zig）时按 glibc 2.34 链接。
+# 需要 cargo、dpkg-deb、rpmbuild、binutils、desktop-file-utils。可用 cargo-zigbuild 和 zig 链接到 glibc 2.34。
 set -euo pipefail
 export LC_ALL=C.UTF-8
 cd "$(dirname "$0")/../.."
@@ -8,7 +8,7 @@ umask 022
 
 MAX_GLIBC=2.34
 TARGET=x86_64-unknown-linux-gnu
-VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | tr -d '\r' | head -n1)
 HOMEPAGE=https://github.com/huangjingquan20/LetterDance
 
 for tool in cargo dpkg-deb rpmbuild objdump sha256sum desktop-file-validate; do
@@ -20,7 +20,7 @@ if cargo zigbuild --help >/dev/null 2>&1; then
 else
     cargo build --release --locked --target "$TARGET"
 fi
-BIN=target/$TARGET/release/letter_dance
+BIN=${CARGO_TARGET_DIR:-target}/$TARGET/release/letter_dance
 
 # 强、弱符号版本需求都不能超过上限。
 NEEDED=$(objdump -p "$BIN" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -n1)
@@ -92,7 +92,7 @@ Recommends: xdg-utils
 Newly typed characters rise into place, including Chinese IME commits.
 
 %install
-cp -a $ROOT/. %{buildroot}/
+cp -a "$ROOT/." "%{buildroot}/"
 
 %files
 /usr/bin/letter_dance
@@ -123,7 +123,8 @@ tar -C "$WORK" --owner=0 --group=0 --numeric-owner -czf "$TAR" "$NAME"
 SUMS=dist/SHA256SUMS.txt
 touch "$SUMS"
 {
-    grep -Ev '[ *](letter-?dance[_-].*\.(deb|rpm)|LetterDance-v.*-linux-.*\.tar\.gz)\r?$' "$SUMS" || true
+    # Windows 打包脚本写出的行尾可能含 CR，先统一再匹配旧条目。
+    sed -E 's/\r$//; /[ *](letter-?dance[_-].*\.(deb|rpm)|LetterDance-v.*-linux-.*\.tar\.gz)$/d' "$SUMS"
     (cd dist && sha256sum "${DEB#dist/}" "${RPM#dist/}" "${TAR#dist/}")
 } >"$WORK/sums"
 install -m644 "$WORK/sums" "$SUMS"

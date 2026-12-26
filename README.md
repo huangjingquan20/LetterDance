@@ -13,17 +13,30 @@
 需要 X11 会话（不支持 Wayland）和 `at-spi2-core`。建议开启合成器；没有合成器时自动改用窗口形状裁剪，运行中开关合成器会自动切换。支持 24 位与 16 位（RGB565）屏幕。
 
 ```bash
-packaging/linux/build-packages.sh              # 生成 dist/ 下的 deb / rpm / tar.gz 与 SHA256SUMS.txt
+bash scripts/build-linux.sh                    # 生成 dist/ 下的 deb / rpm / tar.gz 与 SHA256SUMS.txt
+# 根据发行版选择下列一种安装方式
 sudo apt install ./dist/letter-dance_*_amd64.deb
 sudo dnf install ./dist/letter-dance-*.x86_64.rpm
-tar xf dist/LetterDance-v*-linux-x86_64.tar.gz && LetterDance-v*/install.sh [--prefix DIR] [--autostart]
+tar xf dist/LetterDance-v*-linux-x86_64.tar.gz && LetterDance-v*/install.sh  # 可加 --prefix DIR 或 --autostart
 letter_dance                                   # 启动（或唤起）并打开“参数设置与打字试打体验”
 letter_dance --autostart                       # 静默启动到托盘
 letter_dance --diagnostics                     # 运行状态与故障诊断
-letter_dance --diagnose                        # 终端里做环境检查
+letter_dance --diagnose                        # 终端里做环境检查，缺少托盘不影响退出码
+letter_dance --quit                            # 退出当前 X11 会话的后台进程
 ```
 
-打包需要 Rust 1.85+、`dpkg-deb`、`rpmbuild`；装有 `cargo-zigbuild` 时链接到 glibc 2.34。
+从源码运行可直接用 `cargo run --locked`。打包需要 Rust 1.85+、`dpkg-deb`、`rpmbuild`、`binutils`、`desktop-file-utils`。如果本机链接结果需要高于 2.34 的 glibc，请安装 `cargo-zigbuild` 和 Zig 后重新打包。
+
+在 Ubuntu 上安装 `xvfb xauth xdotool x11-utils openbox xcompmgr dbus-daemon at-spi2-core python3-gi gir1.2-gtk-3.0` 后可运行以下回归测试。脚本在临时用户目录和独立 X11 桌面中验证设置窗口、GTK 输入动效、模拟中文整词提交、视觉兜底、快捷键、密码框和后台退出。
+
+```bash
+cargo test --locked
+cargo build --locked
+bash scripts/test-linux-x11.sh
+DEPTH=16 bash scripts/test-linux-x11.sh
+# 另装 ibus、ibus-gtk3、ibus-libpinyin、fonts-wqy-zenhei 后验证真实智能拼音
+bash scripts/test-linux-ibus.sh target/debug/letter_dance
+```
 
 - 托盘：左键打开设置试打窗，中键暂停 / 恢复，右键菜单含性能档位、配置文件、自启和故障诊断。蓝色为启用，灰色为暂停。
 - 配置文件：`~/.config/letterdance/config.toml`，保存后立即生效（也可发送 `SIGHUP`）。旧版仅升级仍是默认值的 220ms / 7px。在设置窗口里保存会重写配置文件，手写注释不保留。
@@ -193,4 +206,4 @@ powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1
 - 优先走 AT-SPI2（GTK3、VTE 终端、开启无障碍的 Chrome / Electron 等）。
 - 拿不到字符坐标的程序（GTK4、xterm、未开无障碍的浏览器、自绘界面）走视觉兜底：仅在打字按键后比较焦点窗口前后两帧（只在内存中，不保存），识别并剥离竖线、实心块、空心块、下划线光标。
 - 密码框（无障碍角色或圆点掩码）、黑名单程序、全屏游戏 / 视频（全屏编辑器与终端照常）、删除 / 回车 / 方向键 / 组合键、大面积重绘不触发动画。
-- 局限：视觉兜底无法区分没有下划线的内联输入法候选与已上屏文字；GTK 等无障碍程序里的行内拼音预编辑不会逐字上浮（预编辑内容不经过 AT-SPI），`ime_show_pinyin` 开关在 Linux 版暂无效果；不支持 Wayland。
+- 局限：视觉兜底无法区分没有下划线的内联输入法候选与已上屏文字；GTK 行内预编辑依靠视觉识别，智能拼音可能直接预览汉字。首次上屏前，部分预览可能被识别为普通输入，`ime_show_pinyin` 无法保证过滤所有预览；不支持 Wayland。

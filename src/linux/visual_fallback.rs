@@ -214,6 +214,8 @@ struct Baseline {
 }
 
 struct Pending {
+    /// 记录按键开始时的代次，绘制时不能借用退格后的新代次。
+    generation: u64,
     first: Instant,
     last: Instant,
     keys: usize,
@@ -221,6 +223,10 @@ struct Pending {
     tick: usize,
     /// AT-SPI 程序：只找它不会上报的内联预编辑文字。
     preedit_only: bool,
+}
+
+fn still_current(window: Window, generation: u64, focus: Option<Window>, current: u64) -> bool {
+    generation == current && focus == Some(window)
 }
 
 struct Engine {
@@ -295,7 +301,7 @@ fn capture_area(window: ScreenRect, caret: Option<ScreenRect>) -> Option<ScreenR
 }
 
 impl Engine {
-    /// 当前焦点窗口；黑名单、全屏或自身时返回 `None`。
+    /// 当前焦点窗口；暂停或自身时返回 `None`。
     fn target(&mut self) -> Option<Window> {
         self.shared.reload_if_changed();
         if !self.shared.enabled.load(Ordering::Relaxed) {
@@ -345,19 +351,19 @@ impl Engine {
             .map(|(_, c)| c)
     }
 
+    fn reset(&mut self, at: Instant) {
+        self.settle = Some(at + SETTLE_FOCUS);
+        self.stale = None;
+        self.pending = None;
+        self.baseline = None;
+        self.caret = None;
+        self.undo = None;
+    }
+
     fn key(&mut self, key: Key) {
         match key.kind {
-            KeyKind::Focus => {
-                self.settle = Some(key.at + SETTLE_FOCUS);
-                return;
-            }
-            KeyKind::Edit => {
-                self.settle = Some(key.at + SETTLE_FOCUS);
-                self.stale = None;
-                self.pending = None;
-                self.baseline = None;
-                self.caret = None;
-                self.undo = None;
+            KeyKind::Focus | KeyKind::Edit => {
+                self.reset(key.at);
                 return;
             }
             KeyKind::Erase => {
@@ -376,6 +382,14 @@ impl Engine {
             KeyKind::Char | KeyKind::Commit => {}
         }
         let commit = key.kind == KeyKind::Commit;
+        let generation = self.shared.generation.load(Ordering::SeqCst);
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.generation != generation)
+        {
+            self.reset(key.at);
+        }
         if let Some(p) = &mut self.pending {
             // 空格 / 数字在 AT-SPI 程序里会提交文字，由它处理。
             if p.preedit_only && commit {
@@ -432,6 +446,7 @@ impl Engine {
         }
         if self.baseline.is_some() {
             self.pending = Some(Pending {
+                generation,
                 first: key.at,
                 last: key.at,
                 keys: 1,
@@ -517,10 +532,10 @@ impl Engine {
             self.refresh();
             return;
         }
-        let Some((first, commit, keys, preedit_only)) = self
+        let Some((first, commit, keys, preedit_only, generation)) = self
             .pending
             .as_ref()
-            .map(|p| (p.first, p.commit, p.keys, p.preedit_only))
+            .map(|p| (p.first, p.commit, p.keys, p.preedit_only, p.generation))
         else {
             return;
         };
@@ -530,9 +545,8 @@ impl Engine {
         };
         let (window, area) = (base.window, base.area);
         // 焦点切换或被认领：放弃。
-        if self.target().map(|w| (w.id, w.rect)) != Some((window.id, window.rect)) {
-            self.pending = None;
-            self.baseline = None;
+        if !self.current_target(window, generation) {
+            self.reset(Instant::now());
             return;
         }
         let Some(after) = self.grab(window, area) else {
@@ -598,7 +612,12 @@ impl Engine {
                     self.baseline = None;
                     return;
                 }
-                self.emit(&after, &found);
+                // 等待 AT-SPI 时可能发生退格、切窗、移动窗口或暂停。
+                if !self.current_target(window, generation) || self.blocked(&window) {
+                    self.reset(Instant::now());
+                    return;
+                }
+                self.emit(&after, &found, generation);
                 stats::bump(&self.shared.stats.received);
                 stats::bump(&self.shared.stats.caret_visual);
                 let names = self.screen.window_names(&window);
@@ -619,7 +638,16 @@ impl Engine {
         }
     }
 
-    fn emit(&self, frame: &Baseline, found: &Found) {
+    fn current_target(&mut self, window: Window, generation: u64) -> bool {
+        still_current(
+            window,
+            generation,
+            self.target(),
+            self.shared.generation.load(Ordering::SeqCst),
+        ) && !self.claims.is_secure(window.pid, window.id)
+    }
+
+    fn emit(&self, frame: &Baseline, found: &Found, generation: u64) {
         let cfg = self.shared.config();
         let events: Vec<SpawnGlyphEvent> = found
             .glyphs
@@ -671,7 +699,7 @@ impl Engine {
             // 快速连打时一次差分含多个字，仍按逐字输入限 3 个。
             is_ime_commit: found.commit && !found.preedit,
             events,
-            generation: self.shared.generation.load(Ordering::SeqCst),
+            generation,
         });
     }
 }
@@ -712,6 +740,36 @@ pub(super) fn spawn(shared: Shared, claims: Claims, keys: Receiver<Key>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_frame_expires_on_delete_focus_change_or_window_reuse() {
+        let win = Window {
+            id: 4,
+            pid: Some(2),
+            rect: ScreenRect {
+                left: 0,
+                top: 0,
+                right: 100,
+                bottom: 80,
+            },
+        };
+        assert!(still_current(win, 7, Some(win), 7));
+        assert!(!still_current(win, 7, Some(win), 8));
+        assert!(!still_current(win, 7, None, 7));
+        for other in [
+            Window { id: 5, ..win },
+            Window {
+                pid: Some(3),
+                ..win
+            },
+            Window {
+                rect: offset(win.rect, 1, 0),
+                ..win
+            },
+        ] {
+            assert!(!still_current(win, 7, Some(other), 7));
+        }
+    }
 
     #[test]
     fn atspi_events_suppress_the_fallback() {

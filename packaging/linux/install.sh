@@ -20,7 +20,8 @@ if [ -z "$PREFIX" ]; then
     if [ "$(id -u)" = 0 ]; then PREFIX=/usr/local; else PREFIX="${HOME:?}/.local"; fi
 fi
 case $PREFIX in *$'\n'*) echo "前缀不能包含换行" >&2; exit 2 ;; esac
-case $PREFIX in /*) ;; *) PREFIX="$PWD/$PREFIX" ;; esac
+# 保证从已安装的卸载脚本推导出的路径和自启项一致（相对路径、尾随斜杠等）。
+PREFIX=$(realpath -m -- "$PREFIX")
 
 MANIFEST_DIR="$PREFIX/share/letterdance"
 MANIFEST="$MANIFEST_DIR/created-dirs"

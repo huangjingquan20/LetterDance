@@ -46,20 +46,22 @@ const QUEUE: usize = 32;
 const APP_CACHE: usize = 32;
 const PAD: i32 = 3;
 
-fn a11y_connection() -> zbus::Result<Connection> {
+fn a11y_connection(enable: bool) -> zbus::Result<Connection> {
     let session = Connection::session()?;
     let bus = Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus")?;
     let address: String = bus.call("GetAddress", &())?;
-    // 通知 Chromium / Qt / GTK 等程序开启无障碍支持。
-    let status = Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Status")?;
-    let _ = status.set_property("IsEnabled", true);
+    if enable {
+        // 通知 Chromium / Qt / GTK 等程序开启无障碍支持。
+        let status = Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Status")?;
+        let _ = status.set_property("IsEnabled", true);
+    }
     connection::Builder::address(address.as_str())?
         .method_timeout(CALL_TIMEOUT)
         .build()
 }
 
 pub(super) fn probe() -> Result<String, String> {
-    a11y_connection()
+    a11y_connection(false)
         .map(|_| "无障碍总线可用".to_string())
         .map_err(|e| format!("无法连接无障碍总线（请安装 at-spi2-core 并在桌面会话内运行）: {e}"))
 }
@@ -153,7 +155,7 @@ pub(super) fn spawn(shared: Shared, claims: Claims) -> Result<(), BoxError> {
         .spawn(move || {
             let mut failures = 0u32;
             loop {
-                let session = a11y_connection()
+                let session = a11y_connection(true)
                     .map_err(BoxError::from)
                     .and_then(|conn| listen(conn, shared.clone(), claims.clone()));
                 match session {

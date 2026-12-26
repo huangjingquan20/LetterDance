@@ -21,7 +21,7 @@ if [ -z "$PREFIX" ]; then
         *) if [ "$(id -u)" = 0 ]; then PREFIX=/usr/local; else PREFIX="${HOME:?}/.local"; fi ;;
     esac
 fi
-case $PREFIX in /*) ;; *) PREFIX="$PWD/$PREFIX" ;; esac
+PREFIX=$(realpath -m -- "$PREFIX")
 
 BIN="$PREFIX/bin/letter_dance"
 MANIFEST_DIR="$PREFIX/share/letterdance"

@@ -193,11 +193,12 @@ pub(crate) fn warn(line: std::fmt::Arguments<'_>) {
 }
 
 const HELP: &str = "LetterDance (Linux / X11)
-用法: letter_dance [--settings|--diagnostics|--autostart] [--debug] [--diagnose] [--version] [--help]
+用法: letter_dance [--settings|--diagnostics|--autostart|--quit] [--debug] [--diagnose] [--version] [--help]
   （无参数）   启动或唤起，并打开“参数设置与打字试打体验”窗口
   --autostart 静默启动到托盘
   --settings  启动或唤起，打开设置窗口
   --diagnostics 启动或唤起，打开运行状态与故障诊断页
+  --quit      退出当前显示器会话的常驻进程
   --debug     向 stderr 输出运行日志（不含任何输入内容）
   --diagnose  检查 X11 / 合成器 / 无障碍总线 / 托盘 / 配置 后退出
 快捷键: Ctrl+Alt+Shift+K 暂停/恢复";
@@ -219,12 +220,14 @@ fn force_x11_backend() {
 pub fn run() -> i32 {
     force_x11_backend();
     let mut debug = std::env::var_os("LETTERDANCE_DEBUG").is_some();
+    let mut quit = false;
     let mut diagnose = false;
     let mut autostart = false;
     let mut diagnostics = false;
     let mut ui_only = false;
     for arg in std::env::args_os().skip(1) {
         match arg.to_str() {
+            Some("--quit") => quit = true,
             Some("--debug") => debug = true,
             Some("--diagnose") => diagnose = true,
             Some("--autostart") => autostart = true,
@@ -246,6 +249,13 @@ pub fn run() -> i32 {
             }
         }
     }
+    if quit {
+        if runtime::request("quit").as_deref() == Some("ok") {
+            return 0;
+        }
+        warn(format_args!("无法联系当前 X11 会话的 LetterDance 进程"));
+        return 1;
+    }
     if diagnose {
         return run_diagnose();
     }
@@ -262,6 +272,9 @@ pub fn run() -> i32 {
 }
 
 fn is_wayland(wayland_display: Option<&str>, session_type: Option<&str>) -> bool {
+    if session_type.is_some_and(|v| v.eq_ignore_ascii_case("x11")) {
+        return false;
+    }
     wayland_display.is_some_and(|v| !v.is_empty())
         || session_type.is_some_and(|v| v.eq_ignore_ascii_case("wayland"))
 }
@@ -318,7 +331,14 @@ fn diagnose_report() -> Vec<Check> {
         out.push((ok, name, detail));
     }
     out.push(check("AT-SPI2", atspi::probe()));
-    out.push(check("系统托盘 (SNI)", tray::probe()));
+    out.push(match tray::probe() {
+        Ok(detail) => (Some(true), "系统托盘 (SNI)", detail),
+        Err(detail) => (
+            None,
+            "系统托盘 (SNI)",
+            format!("{detail}，可用 --quit 退出"),
+        ),
+    });
     out.push((None, "输入法 (IME)", input_method()));
     let path = Config::config_path();
     out.push(check(
@@ -471,6 +491,9 @@ fn serve_ipc(instance: &runtime::Instance, shared: &Shared) -> std::io::Result<(
             "show-diagnostics" => {
                 let _ = tx.send(Msg::ShowWindow { diagnostics: true });
             }
+            "quit" => {
+                let _ = tx.send(Msg::Quit);
+            }
             "stats" => return stats.render(),
             "reset-stats" => stats.reset(),
             _ => return "unknown".into(),
@@ -482,7 +505,7 @@ fn serve_ipc(instance: &runtime::Instance, shared: &Shared) -> std::io::Result<(
 /// `open`：启动后要显示的窗口页（`None` 为静默自启）。
 fn run_app(debug: bool, open: Option<bool>) -> Result<(), BoxError> {
     if wayland_session() {
-        warn(format_args!("{WAYLAND_HINT}"));
+        return Err(WAYLAND_HINT.into());
     }
     let mut overlay = overlay::Overlay::new()?;
     let dir = runtime::runtime_dir().ok_or("找不到可用的私有运行目录")?;
@@ -695,6 +718,7 @@ mod tests {
     fn wayland_detection() {
         assert!(is_wayland(Some("wayland-0"), None));
         assert!(is_wayland(None, Some("Wayland")));
+        assert!(!is_wayland(Some("wayland-0"), Some("x11")));
         assert!(!is_wayland(Some(""), Some("x11")));
         assert!(!is_wayland(None, None));
     }
